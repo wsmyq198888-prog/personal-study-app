@@ -1,0 +1,38 @@
+name: PersonalStudyApp
+options:
+  bundleIdPrefix: com.qixi
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+targets:
+  PersonalStudyApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: PersonalStudyApp
+    info:
+      path: PersonalStudyApp/Info.plist
+      properties:
+        CFBundleDisplayName: 学习
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: 拍照录入错题和教辅资料
+        NSPhotoLibraryUsageDescription: 从相册导入错题和教辅图片
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.qixi.personalstudyapp
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
