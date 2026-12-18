@@ -1,0 +1,66 @@
+import Foundation
+import Security
+
+enum KeychainHelper {
+    private static let service = "com.qixi.personalstudyapp"
+
+    static func save(_ value: String, for key: String) -> Bool {
+        guard let data = value.data(using: .utf8) else { return false }
+
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key
+        ]
+
+        let existsStatus = SecItemCopyMatching(baseQuery as CFDictionary, nil)
+        if existsStatus == errSecSuccess {
+            let attributes: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock
+            ]
+            let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+            return updateStatus == errSecSuccess
+        } else {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+            return addStatus == errSecSuccess
+        }
+    }
+
+    static func read(for key: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return value
+    }
+
+    static func delete(for key: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+enum AISettingsKeys {
+    static let apiKey = "ai_api_key"
+    static let baseURL = "ai_base_url"
+    static let modelName = "ai_model_name"
+}
