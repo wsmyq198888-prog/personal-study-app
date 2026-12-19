@@ -1176,7 +1176,7 @@ private struct GoalCardView: View {
             radius: 22,
             padding: 16,
             level: dimmed ? .thin : .regular,
-            glow: !dimmed
+            glow: dimmed ? nil : accent
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 12) {
