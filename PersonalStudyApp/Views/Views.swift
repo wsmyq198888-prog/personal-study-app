@@ -189,7 +189,7 @@ struct TodayView: View {
                                         .font(.system(size: 56, weight: .bold, design: .rounded))
                                         .monospacedDigit()
 
-                                    Text("道待复习")
+                                    Text("项待复习（错题+知识点）")
                                         .font(.title3.weight(.semibold))
                                         .foregroundStyle(.secondary)
                                 }
@@ -213,7 +213,7 @@ struct TodayView: View {
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                 } else if stats.dueCount > max(1, dailyLimit) {
-                                    Text("今天先复习 \(max(1, dailyLimit)) 道，其余 \(stats.dueCount - max(1, dailyLimit)) 道顺延，可在设置里调整每日数量。")
+                                    Text("今天先复习 \(max(1, dailyLimit)) 项（按科目均衡、约 \(max(5, dailyMinutes)) 分钟上限），其余顺延，可在设置里调整。")
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                 }
@@ -443,11 +443,11 @@ struct TodayView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
-                        SettingsView()
+                        AISettingsView()
                     } label: {
                         Image(systemName: "gearshape")
                     }
-                    .accessibilityLabel("设置")
+                    .accessibilityLabel("AI 接口设置")
                 }
             }
             .onAppear {
@@ -588,6 +588,17 @@ struct LibraryView: View {
     @State private var importSource: MaterialImportSource?
     @State private var pendingFileURL: URL?
     @State private var showSemanticSearch = false
+    // 阶段3·资料浏览筛选：书名/章节/来源（科目宫格与搜索已有）
+    @State private var bookFilter: String?
+    @State private var chapterFilter: String?
+    @State private var sourceFilter: String?
+    @State private var bookOptions: [String] = []
+    @State private var chapterOptions: [String] = []
+    @State private var sourceOptions: [String] = []
+
+    private var hasBrowseFilter: Bool {
+        bookFilter != nil || chapterFilter != nil || sourceFilter != nil
+    }
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -613,6 +624,8 @@ struct LibraryView: View {
                             }
                         }
 
+                        browseFilterRow
+
                         HStack(alignment: .firstTextBaseline) {
                             Text(
                                 isSearching
@@ -637,9 +650,9 @@ struct LibraryView: View {
                         if materials.isEmpty {
                             EmptyStateView(
                                 icon: isSearching ? "magnifyingglass" : "books.vertical",
-                                title: isSearching ? "没搜到相关资料" : "还没有资料",
-                                message: isSearching
-                                    ? "换个关键词试试"
+                                title: (isSearching || hasBrowseFilter) ? "没找到符合条件的资料" : "还没有资料",
+                                message: (isSearching || hasBrowseFilter)
+                                    ? "换个关键词，或清掉书名/章节/来源筛选试试"
                                     : "点右上角 + 扫描、从相册或文件导入教辅，识别文字可校对搜索。",
                                 actionTitle: isSearching ? nil : "扫描导入",
                                 action: isSearching ? nil : { importSource = .scan }
@@ -711,6 +724,81 @@ struct LibraryView: View {
                 reload()
             }
         }
+    }
+
+    private var browseFilterRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    browseFilterMenu(title: "书名", options: bookOptions, selection: $bookFilter)
+                    browseFilterMenu(title: "章节", options: chapterOptions, selection: $chapterFilter)
+                    browseFilterMenu(title: "来源", options: sourceOptions, selection: $sourceFilter)
+                    if hasBrowseFilter {
+                        Button("清除筛选") {
+                            bookFilter = nil
+                            chapterFilter = nil
+                            sourceFilter = nil
+                            reload()
+                        }
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(AppTheme.accent(colorScheme))
+                    }
+                }
+            }
+            if hasBrowseFilter {
+                Text("筛选中：\([bookFilter, chapterFilter, sourceFilter].compactMap { $0 }.joined(separator: " · "))，共 \(materials.count) 份")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func browseFilterMenu(title: String, options: [String],
+                                  selection: Binding<String?>) -> some View {
+        Menu {
+            Button {
+                selection.wrappedValue = nil
+                reload()
+            } label: {
+                if selection.wrappedValue == nil {
+                    Label("全部\(title)", systemImage: "checkmark")
+                } else {
+                    Text("全部\(title)")
+                }
+            }
+            Divider()
+            ForEach(options, id: \.self) { option in
+                Button {
+                    selection.wrappedValue = option
+                    reload()
+                } label: {
+                    if selection.wrappedValue == option {
+                        Label(option, systemImage: "checkmark")
+                    } else {
+                        Text(option)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(selection.wrappedValue.map { "\(title)：\($0)" } ?? title)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption2)
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(selection.wrappedValue == nil ? Color.primary : Color.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                selection.wrappedValue == nil
+                    ? AnyShapeStyle(.ultraThinMaterial)
+                    : AnyShapeStyle(AppTheme.accent(colorScheme)),
+                in: Capsule()
+            )
+        }
+        .disabled(options.isEmpty)
+        .opacity(options.isEmpty ? 0.45 : 1)
     }
 
     private func subjectCell(_ subject: Subject) -> some View {
@@ -813,10 +901,24 @@ struct LibraryView: View {
         let fetchedMaterials = database.fetchMaterials(
             subject: selectedSubject,
             searchText: searchText
-        )
+        ).filter { material in
+            (bookFilter == nil || material.title == bookFilter) &&
+            (chapterFilter == nil || material.chapter == chapterFilter) &&
+            (sourceFilter == nil || material.sourceType == sourceFilter)
+        }
 
         materials = fetchedMaterials
         counts = database.subjectMaterialCounts()
+
+        // 筛选选项来自全部资料（不受当前科目/搜索影响），去重排序
+        let all = database.fetchMaterials(subject: nil, searchText: "")
+        func distinct(_ values: [String]) -> [String] {
+            Array(Set(values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty })).sorted()
+        }
+        bookOptions = distinct(all.map(\.title))
+        chapterOptions = distinct(all.map(\.chapter))
+        sourceOptions = distinct(all.map(\.sourceType))
 
         var newPageCounts: [String: Int] = [:]
         for material in fetchedMaterials {

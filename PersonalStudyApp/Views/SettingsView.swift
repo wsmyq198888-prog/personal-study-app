@@ -7,19 +7,14 @@ struct SettingsView: View {
     @EnvironmentObject private var database: AppDatabase
     @Environment(\.colorScheme) private var colorScheme
 
-    @AppStorage(AISettingsKeys.baseURL) private var baseURL = AIService.defaultBaseURL
-    @AppStorage(AISettingsKeys.modelName) private var modelName = "gemini-3.5-flash"
-    @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
-    @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
-    @AppStorage(AISettingsKeys.autoRouting) private var autoRoutingEnabled = true
     @AppStorage(AISettingsKeys.monthlyBudgetCredits) private var monthlyBudgetCredits = 0
-    @AppStorage(AISettingsKeys.voiceModelName) private var voiceModelName = ""
     @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.48
     @AppStorage(AISettingsKeys.voiceIdentifier) private var voiceIdentifier = ""
     @AppStorage(AISettingsKeys.voicePitch) private var voicePitch = 1.0
     @AppStorage(AISettingsKeys.voicePresetId) private var voicePresetId = ""
     @State private var previewSynthesizer = AVSpeechSynthesizer()
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+    @AppStorage(ReviewSettingsKeys.dailyMinutes) private var dailyMinutes = 30
     @AppStorage(AgentSettingsKeys.enabled) private var agentEnabled = true
     @AppStorage(AgentSettingsKeys.autoOrganize) private var agentAutoOrganize = true
     @AppStorage(AgentSettingsKeys.autoBank) private var agentAutoBank = true
@@ -35,15 +30,8 @@ struct SettingsView: View {
     @State private var counts: (materials: Int, mistakes: Int, pages: Int, cards: Int) = (0, 0, 0, 0)
     @State private var aiUsage: (total: Int, failures: Int, cacheHits: Int, byModel: [(model: String, count: Int)]) = (0, 0, 0, [])
 
-    @State private var mainKey = ""
-    @State private var lightKey = ""
-    @State private var mainKeySaved = false
-    @State private var isTestingConnection = false
-    @State private var testResultText = ""
-    @State private var testSucceeded = false
     @State private var tokenTotals: (prompt: Int, completion: Int, hasEstimated: Bool) = (0, 0, false)
     @State private var monthCost: (costCredits: Int, cachedTokens: Int) = (0, 0)
-    @State private var lightKeySaved = false
 
     @State private var showingExporter = false
     @State private var exportDocument: BackupDocument?
@@ -179,158 +167,22 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("AI 主模型（看图讲解）") {
-                    TextField("接口地址", text: $baseURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    TextField("模型名", text: $modelName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("API 密钥", text: $mainKey)
-
-                    HStack {
-                        Button {
-                            saveMainKey()
-                        } label: {
-                            Label("保存主模型密钥", systemImage: "key.fill")
-                        }
-                        .tint(.orange)
-
-                        Spacer()
-
-                        if mainKeySaved {
-                            Text("已保存")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Menu {
-                        ForEach(AIService.mainModelPresets) { preset in
-                            Button {
-                                modelName = preset.name
-                            } label: {
-                                Text(preset.name)
-                                Text(preset.priceLabel)
-                            }
-                        }
+                Section("AI 接口") {
+                    NavigationLink {
+                        AISettingsView()
                     } label: {
-                        Label("常用主模型", systemImage: "list.bullet")
+                        Label("AI 接口（线路/模型/密钥/预算/花费）", systemImage: "point.3.connected.trianglepath.dotted")
                     }
-
-                    Text("价格为 B.AI 官方参考价（2026-12-19），单位美元/每百万 token，实际以账单为准。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    Toggle("流式输出（逐字显示）", isOn: $streamingEnabled)
-
-                    Toggle("自动模型路由（简单任务走便宜模型）", isOn: $autoRoutingEnabled)
-
-                    Text("开着时：打标签、检索扩展、短问答等简单任务自动用轻量模型（没设轻量模型时用 claude-haiku-5.5），拍题讲解和难题用主模型；点「没懂」会自动升级主模型重讲。关掉则全部用主模型。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    Stepper(value: $monthlyBudgetCredits, in: 0...10000000, step: 100000) {
-                        LabeledContent("月预算") {
-                            Text(monthlyBudgetCredits == 0 ? "不限" : "\(monthlyBudgetCredits) 积分")
-                                .monospacedDigit()
-                        }
-                    }
-
-                    Text("本月估算花费达到预算后 AI 会停下并提醒，防止额度不知不觉花完。花费按价格表估算，实际以 B.AI 账单为准。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    Button {
-                        testConnection()
-                    } label: {
-                        if isTestingConnection {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("正在测试连接…")
-                            }
-                        } else {
-                            Label("测试连接", systemImage: "bolt.horizontal.circle")
-                        }
-                    }
-                    .disabled(isTestingConnection)
-
-                    if !testResultText.isEmpty {
-                        Text(testResultText)
-                            .font(.footnote)
-                            .foregroundStyle(testSucceeded ? Color.green : Color.red)
-                    }
-
-                    Text("密钥只存手机钥匙串，不进备份。接口地址默认 B.AI，主模型默认 gemini-3.5-flash（能看图），只需填密钥保存即可。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("AI 轻量模型（打标签）") {
-                    TextField("模型名", text: $lightModelName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    SecureField("API 密钥", text: $lightKey)
-
-                    HStack {
-                        Button {
-                            saveLightKey()
-                        } label: {
-                            Label("保存轻量模型密钥", systemImage: "key.fill")
-                        }
-                        .tint(AppTheme.accent(colorScheme))
-
-                        Spacer()
-
-                        if lightKeySaved {
-                            Text("已保存")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Menu {
-                        ForEach(AIService.lightModelPresets) { preset in
-                            Button {
-                                lightModelName = preset.name
-                            } label: {
-                                Text(preset.name)
-                                Text(preset.priceLabel)
-                            }
-                        }
-                    } label: {
-                        Label("常用轻量模型", systemImage: "list.bullet")
-                    }
-
-                    Text("与主模型共用接口地址；留空则全部用主模型。")
+                    Text(AIService.currentRouteLabel() + "。主+备用线路、模型拉取与收藏、预算路由都在子页里。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
 
                 Section("语音讲题") {
-                    Menu {
-                        Button("自动（轻量模型优先）") { voiceModelName = "" }
-                        Divider()
-                        ForEach(AIService.lightModelPresets) { preset in
-                            Button("\(preset.name) · \(preset.priceLabel)") {
-                                voiceModelName = preset.name
-                            }
-                        }
-                        Divider()
-                        ForEach(AIService.mainModelPresets) { preset in
-                            Button("\(preset.name) · \(preset.priceLabel)") {
-                                voiceModelName = preset.name
-                            }
-                        }
+                    NavigationLink {
+                        VoiceTestView()
                     } label: {
-                        LabeledContent("语音模型") {
-                            Text(voiceModelName.isEmpty ? "自动（快速）" : voiceModelName)
-                                .foregroundStyle(.secondary)
-                        }
+                        Label("语音量化测试（首字/打断/误打断/音色）", systemImage: "waveform.badge.magnifyingglass")
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         LabeledContent("朗读语速") {
@@ -346,7 +198,7 @@ struct SettingsView: View {
                         }
                         Slider(value: $voicePitch, in: 0.6...1.3, step: 0.01)
                     }
-                    Text("语音讲题默认用快速模型保证反应，带图的第一轮用主模型看图。讲几步会停下来问你懂了没有，你随时开口或点「打断」就能打断。")
+                    Text("语音模型在「AI 接口」子页选。讲几步会停下来问你懂了没有，你随时开口或点「打断」就能打断。量化测试页自动记录首字延迟与打断响应，目标首字≤2.5秒、打断≤0.5秒。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -454,6 +306,17 @@ struct SettingsView: View {
                         }
                     }
 
+                    Stepper(value: $dailyMinutes, in: 5...180, step: 5) {
+                        LabeledContent("每日复习时长上限") {
+                            Text("约 \(dailyMinutes) 分钟")
+                                .monospacedDigit()
+                        }
+                    }
+
+                    Text("今日任务 = 到期错题 + 到期知识点卡，按科目均衡排；总量与时长任一到上限，剩下的顺延并在复习页说明，不堆积。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
                     Picker("复习强度（目标保持率）", selection: $fsrsRetention) {
                         Text("85% 减负").tag(0.85)
                         Text("90% 平衡").tag(0.90)
@@ -504,7 +367,6 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.large)
         .tint(AppTheme.accent(colorScheme))
         .onAppear {
-            loadKeys()
             refreshCounts()
         }
         .onChange(of: database.dataVersion) { _, _ in
@@ -642,75 +504,6 @@ struct SettingsView: View {
         aiUsage = database.aiUsageThisMonth()
         tokenTotals = database.aiTokenTotalsThisMonth()
         monthCost = database.aiMonthCostAndCached()
-    }
-
-    private func testConnection() {
-        // 先保存当前输入的密钥，测通即可直接去问 AI
-        if !mainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            _ = KeychainHelper.save(mainKey, for: AISettingsKeys.apiKey)
-            mainKeySaved = true
-        }
-        let config = AIConfig(
-            baseURL: baseURL,
-            apiKey: mainKey,
-            model: modelName,
-            lightModel: lightModelName,
-            lightAPIKey: lightKey,
-            streaming: streamingEnabled
-        )
-        isTestingConnection = true
-        testResultText = ""
-        Task { @MainActor in
-            do {
-                let reply = try await AIService.testConnection(config: config)
-                testSucceeded = true
-                testResultText = "连接成功，模型回复：\(reply)"
-            } catch {
-                testSucceeded = false
-                testResultText = "连接失败：\(chineseErrorMessage(error))"
-            }
-            isTestingConnection = false
-        }
-    }
-
-    private func loadKeys() {
-        if let key = KeychainHelper.read(for: AISettingsKeys.apiKey) {
-            mainKey = key
-            mainKeySaved = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        } else {
-            mainKey = ""
-            mainKeySaved = false
-        }
-
-        if let key = KeychainHelper.read(for: AISettingsKeys.lightAPIKey) {
-            lightKey = key
-            lightKeySaved = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        } else {
-            lightKey = ""
-            lightKeySaved = false
-        }
-    }
-
-    private func saveMainKey() {
-        let saved = KeychainHelper.save(mainKey, for: AISettingsKeys.apiKey)
-
-        if saved {
-            mainKeySaved = !mainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            showAlert(title: "操作成功", message: "主模型密钥已保存。")
-        } else {
-            showAlert(title: "操作失败", message: "无法保存主模型密钥。")
-        }
-    }
-
-    private func saveLightKey() {
-        let saved = KeychainHelper.save(lightKey, for: AISettingsKeys.lightAPIKey)
-
-        if saved {
-            lightKeySaved = !lightKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            showAlert(title: "操作成功", message: "轻量模型密钥已保存。")
-        } else {
-            showAlert(title: "操作失败", message: "无法保存轻量模型密钥。")
-        }
     }
 
     private func exportBackup() {

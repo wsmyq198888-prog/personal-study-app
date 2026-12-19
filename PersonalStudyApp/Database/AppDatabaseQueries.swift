@@ -10,11 +10,16 @@ extension AppDatabase {
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
 
             var stats = TodayStats()
-            stats.dueCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
+            // 阶段3：今日任务 = 到期错题 + 到期知识点卡
+            let dueMistakes = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
+            let dueCards = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_cards WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
+            stats.dueCount = dueMistakes + dueCards
             stats.mistakeTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes")) ?? 0
             stats.notMasteredCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE masteryRaw = ?", arguments: ["未掌握"])) ?? 0
             stats.materialTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM materials")) ?? 0
-            stats.reviewedTodayCount = (try Int.fetchOne(db, sql: "SELECT COUNT(DISTINCT mistakeId) FROM review_logs WHERE reviewedAt >= ? AND reviewedAt < ?", arguments: [todayStart, tomorrowStart])) ?? 0
+            let reviewedMistakes = (try Int.fetchOne(db, sql: "SELECT COUNT(DISTINCT mistakeId) FROM review_logs WHERE reviewedAt >= ? AND reviewedAt < ?", arguments: [todayStart, tomorrowStart])) ?? 0
+            let reviewedCards = (try Int.fetchOne(db, sql: "SELECT COUNT(DISTINCT cardId) FROM knowledge_card_review_logs WHERE reviewedAt >= ? AND reviewedAt < ?", arguments: [todayStart, tomorrowStart])) ?? 0
+            stats.reviewedTodayCount = reviewedMistakes + reviewedCards
             return stats
         }) ?? TodayStats()
     }
@@ -377,6 +382,18 @@ extension AppDatabase {
         }) ?? []
     }
 
+    /// 全部到期知识点卡，按到期日、科目排序
+    func dueKnowledgeCards() -> [KnowledgeCard] {
+        guard let dbWriter else { return [] }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        return (try? dbWriter.read { db in
+            try KnowledgeCard.fetchAll(db, sql: "SELECT * FROM knowledge_cards WHERE nextReviewDate < ? ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
+                                       arguments: [tomorrowStart])
+        }) ?? []
+    }
+
     /// 六科待复习分布（subjectRaw -> 数量）
     func dueCountsBySubject() -> [String: Int] {
         guard let dbWriter else { return [:] }
@@ -384,8 +401,8 @@ extension AppDatabase {
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return (try? dbWriter.read { db -> [String: Int] in
-            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM mistakes WHERE nextReviewDate < ? GROUP BY subjectRaw",
-                                        arguments: [tomorrowStart])
+            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM (SELECT subjectRaw FROM mistakes WHERE nextReviewDate < ? UNION ALL SELECT subjectRaw FROM knowledge_cards WHERE nextReviewDate < ?) GROUP BY subjectRaw",
+                                        arguments: [tomorrowStart, tomorrowStart])
             var result: [String: Int] = [:]
             for row in rows {
                 if let subject = row["subjectRaw"] as String? {
@@ -403,8 +420,8 @@ extension AppDatabase {
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return try? dbWriter.read { db in
-            try Date.fetchOne(db, sql: "SELECT MIN(nextReviewDate) FROM mistakes WHERE nextReviewDate >= ?",
-                              arguments: [tomorrowStart])
+            try Date.fetchOne(db, sql: "SELECT MIN(nextReviewDate) FROM (SELECT nextReviewDate FROM mistakes WHERE nextReviewDate >= ? UNION ALL SELECT nextReviewDate FROM knowledge_cards WHERE nextReviewDate >= ?)",
+                              arguments: [tomorrowStart, tomorrowStart])
         } ?? nil
     }
 
@@ -416,8 +433,8 @@ extension AppDatabase {
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         let dayAfterStart = calendar.date(byAdding: .day, value: 2, to: todayStart) ?? todayStart.addingTimeInterval(172_800)
         return (try? dbWriter.read { db in
-            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ?",
-                              arguments: [tomorrowStart, dayAfterStart])) ?? 0
+            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (SELECT nextReviewDate FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ? UNION ALL SELECT nextReviewDate FROM knowledge_cards WHERE nextReviewDate >= ? AND nextReviewDate < ?)",
+                              arguments: [tomorrowStart, dayAfterStart, tomorrowStart, dayAfterStart])) ?? 0
         }) ?? 0
     }
 
@@ -427,7 +444,7 @@ extension AppDatabase {
         let calendar = Calendar.current
         let days: Set<Date> = (try? dbWriter.read { db -> Set<Date> in
             var result = Set<Date>()
-            let logDates = try Date.fetchAll(db, sql: "SELECT reviewedAt FROM review_logs")
+            let logDates = try Date.fetchAll(db, sql: "SELECT reviewedAt FROM review_logs UNION ALL SELECT reviewedAt FROM knowledge_card_review_logs")
             for date in logDates { result.insert(calendar.startOfDay(for: date)) }
             let checkInDates = try Date.fetchAll(db, sql: "SELECT date FROM check_ins")
             for date in checkInDates { result.insert(calendar.startOfDay(for: date)) }

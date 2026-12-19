@@ -11,6 +11,45 @@ private enum ReviewSessionKeys {
     static let wrong = "review.session.wrong"
     static let masteredNew = "review.session.masteredNew"
     static let assessedIndex = "review.session.assessedIndex"
+    static let planNote = "review.session.planNote"
+}
+
+/// 今日任务一项：到期错题或到期知识点卡。
+private enum ReviewQueueItem: Identifiable {
+    case mistake(Mistake)
+    case card(KnowledgeCard)
+
+    var id: String {
+        switch self {
+        case .mistake(let m): return "m:" + m.id
+        case .card(let c): return "c:" + c.id
+        }
+    }
+    var subject: Subject {
+        switch self {
+        case .mistake(let m): return m.subject
+        case .card(let c): return c.subject
+        }
+    }
+    var dueDate: Date {
+        switch self {
+        case .mistake(let m): return m.nextReviewDate
+        case .card(let c): return c.nextReviewDate
+        }
+    }
+    /// 预估分钟：错题重做约 3 分钟，知识点卡回忆约 1 分钟。
+    var estimatedMinutes: Int {
+        switch self {
+        case .mistake: return 3
+        case .card: return 1
+        }
+    }
+    var kindLabel: String {
+        switch self {
+        case .mistake: return "错题"
+        case .card: return "知识点"
+        }
+    }
 }
 
 struct DailyReviewView: View {
@@ -18,8 +57,9 @@ struct DailyReviewView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+    @AppStorage(ReviewSettingsKeys.dailyMinutes) private var dailyMinutes = 30
 
-    @State private var queue: [Mistake] = []
+    @State private var queue: [ReviewQueueItem] = []
     @State private var index: Int = 0
     @State private var correctCount: Int = 0
     @State private var hintedCount: Int = 0
@@ -29,6 +69,13 @@ struct DailyReviewView: View {
     @State private var remainingDue: Int = 0
     @State private var tomorrowDueCount: Int = 0
     @State private var assessedIndex: Int = -1
+    @State private var planNote: String = ""
+    @State private var cardRevealed = false
+    @State private var cardAssessed = false
+    @State private var cardErrorText = ""
+    @State private var streak: Int = 0
+    @State private var weakTop: [KnowledgePointStat] = []
+    @State private var masterySummary: String = ""
 
     private enum Phase: Equatable {
         case loading
@@ -90,7 +137,7 @@ struct DailyReviewView: View {
                 loadOrStart()
             }
             if phase == .summary {
-                tomorrowDueCount = database.tomorrowDueCount()
+                refreshSummaryStats()
             }
         }
     }
@@ -99,10 +146,13 @@ struct DailyReviewView: View {
         VStack(spacing: 14) {
             VStack(spacing: 10) {
                 HStack {
-                    Text("第 \(index + 1) / \(queue.count) 题")
+                    Text("第 \(index + 1) / \(queue.count) 项")
                         .font(.subheadline.weight(.semibold))
                         .monospacedDigit()
                     Spacer()
+                    Text("连续复习 \(streak) 天")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
                 GeometryReader { proxy in
@@ -117,59 +167,173 @@ struct DailyReviewView: View {
                 }
                 .frame(height: 8)
                 .animation(.spring(response: 0.45, dampingFraction: 0.85), value: index)
+
+                if !planNote.isEmpty {
+                    Text(planNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
 
             if index < queue.count {
-                let mistake = queue[index]
+                let item = queue[index]
 
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(AppTheme.subjectColor(mistake.subject, colorScheme))
+                        .fill(AppTheme.subjectColor(item.subject, colorScheme))
                         .frame(width: 8, height: 8)
 
-                    Text(mistake.subject.rawValue)
+                    Text("\(item.subject.rawValue) · \(item.kindLabel)")
                         .font(.footnote.weight(.medium))
 
                     Spacer()
                 }
                 .padding(.horizontal, 16)
 
-                MistakeRedoView(
-                    mistake: mistake,
-                    embedded: true,
-                    finishTitle: index == queue.count - 1 ? "完成复习" : "下一题",
-                    onAssessed: { result, updated in
-                        guard index < queue.count, assessedIndex != index else { return }
-                        assessedIndex = index
-
-                        let original = queue[index]
-
-                        switch result {
-                        case .independent:
-                            correctCount += 1
-                        case .hinted:
-                            hintedCount += 1
-                        case .wrong:
-                            wrongCount += 1
+                switch item {
+                case .mistake(let mistake):
+                    MistakeRedoView(
+                        mistake: mistake,
+                        embedded: true,
+                        finishTitle: index == queue.count - 1 ? "完成复习" : "下一项",
+                        onAssessed: { result, updated in
+                            recordAssessment(result: result,
+                                             wasMastered: mistake.mastery == .mastered,
+                                             isMastered: updated.mastery == .mastered)
+                            queue[index] = .mistake(updated)
+                            saveSession()
+                        },
+                        onFinished: {
+                            advance()
                         }
-
-                        if updated.mastery == .mastered && original.mastery != .mastered {
-                            masteredNewCount += 1
-                        }
-
-                        queue[index] = updated
-                        saveSession()
-                    },
-                    onFinished: {
-                        advance()
-                    }
-                )
-                .id(mistake.id)
+                    )
+                    .id(item.id)
+                case .card(let card):
+                    cardReviewView(card)
+                        .id(item.id)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    /// 知识点卡复习：先回忆，翻面后自评 会/模糊/不会（映射 FSRS good/hard/again）。
+    private func cardReviewView(_ card: KnowledgeCard) -> some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                GlassCard(radius: 20, padding: 18, level: .regular) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !card.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(card.title)
+                                .font(.headline)
+                        }
+                        LatexTextView(text: card.front.isEmpty ? card.title : card.front)
+                        if !card.knowledgePoints.isEmpty {
+                            Text(card.knowledgePoints.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if cardRevealed {
+                            Divider()
+                            LatexTextView(text: card.back.isEmpty ? "（背面还没填写）" : card.back)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if !cardRevealed {
+                    primaryButton("想好了，翻面看答案") {
+                        withAnimation(AppTheme.standardSpring) { cardRevealed = true }
+                    }
+                } else if !cardAssessed {
+                    let previews = FSRSScheduler.previewLabels(for: card.fsrsState)
+                    HStack(spacing: 10) {
+                        assessButton("会", preview: previews[.independent], color: .green) {
+                            assessCard(card, result: .independent)
+                        }
+                        assessButton("模糊", preview: previews[.hinted], color: .orange) {
+                            assessCard(card, result: .hinted)
+                        }
+                        assessButton("不会", preview: previews[.wrong], color: .red) {
+                            assessCard(card, result: .wrong)
+                        }
+                    }
+                    if !cardErrorText.isEmpty {
+                        Text(cardErrorText)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Text("会 = 独立想起，模糊 = 想起来但吃力，不会 = 没想起。按钮下方是下次复习时间。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    primaryButton(index == queue.count - 1 ? "完成复习" : "下一项") {
+                        advance()
+                    }
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    private func assessButton(_ title: String, preview: String?, color: Color,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                if let preview {
+                    Text(preview)
+                        .font(.caption2)
+                        .opacity(0.85)
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color)
+            )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    private func assessCard(_ card: KnowledgeCard, result: ReviewResult) {
+        guard !cardAssessed else { return }
+        do {
+            let updated = try database.applyCardReview(cardId: card.id, result: result)
+            recordAssessment(result: result,
+                             wasMastered: card.mastery == .mastered,
+                             isMastered: updated.mastery == .mastered)
+            queue[index] = .card(updated)
+            cardAssessed = true
+            database.bumpDataVersion()
+            saveSession()
+        } catch {
+            // 失败不推进、不计数，明说原因可重试
+            cardAssessed = false
+            cardErrorText = "保存失败：\(chineseErrorMessage(error))，再点一次自评。"
+        }
+    }
+
+    private func recordAssessment(result: ReviewResult, wasMastered: Bool, isMastered: Bool) {
+        guard index < queue.count, assessedIndex != index else { return }
+        assessedIndex = index
+        switch result {
+        case .independent:
+            correctCount += 1
+        case .hinted:
+            hintedCount += 1
+        case .wrong:
+            wrongCount += 1
+        }
+        if isMastered && !wasMastered {
+            masteredNewCount += 1
+        }
     }
 
     private var summaryView: some View {
@@ -184,7 +348,7 @@ struct DailyReviewView: View {
                         Text("今日复习完成")
                             .font(.title2.bold())
 
-                        Text("保持节奏，错题会越来越少。")
+                        Text("连续复习 \(streak) 天，保持节奏，错题会越来越少。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -193,9 +357,9 @@ struct DailyReviewView: View {
 
                 GlassCard(radius: 20, padding: 18, level: .regular) {
                     VStack(spacing: 12) {
-                        statRow(title: "独立做对", value: correctCount)
-                        statRow(title: "提示后做对", value: hintedCount)
-                        statRow(title: "做错", value: wrongCount)
+                        statRow(title: "会", value: correctCount)
+                        statRow(title: "模糊", value: hintedCount)
+                        statRow(title: "不会", value: wrongCount)
                         statRow(title: "新掌握", value: masteredNewCount)
 
                         Divider()
@@ -204,10 +368,40 @@ struct DailyReviewView: View {
                     }
                 }
 
+                if !masterySummary.isEmpty || !weakTop.isEmpty {
+                    GlassCard(radius: 20, padding: 18, level: .regular) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("掌握度与薄弱排行")
+                                .font(.headline)
+                            if !masterySummary.isEmpty {
+                                Text(masterySummary)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            ForEach(Array(weakTop.enumerated()), id: \.element.id) { offset, stat in
+                                HStack(spacing: 8) {
+                                    Text("\(offset + 1).")
+                                        .font(.subheadline.weight(.semibold))
+                                        .monospacedDigit()
+                                    Text("\(stat.subjectRaw) · \(stat.name)")
+                                        .font(.subheadline)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("未掌握 \(stat.notMasteredCount) 题")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
                 if remainingDue > 0 {
                     GlassCard(radius: 20, padding: 18, level: .regular) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("还有 \(remainingDue) 道到期错题顺延，可继续复习下一组。")
+                            Text("还有 \(remainingDue) 项到期顺延（总量/时长上限），可继续复习下一组，不会堆成负担。")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
 
@@ -234,10 +428,10 @@ struct DailyReviewView: View {
                         .font(.system(size: 54))
                         .foregroundStyle(.green)
 
-                    Text("今天没有到期错题")
+                    Text("今天没有到期复习")
                         .font(.title2.bold())
 
-                    Text("可以休息一下，或去整理新的知识点。")
+                    Text("到期错题和到期知识点都清完了，可以休息一下，或去整理新的知识点。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -281,6 +475,7 @@ struct DailyReviewView: View {
     }
 
     private func loadOrStart() {
+        streak = database.streakDays()
         let defaults = UserDefaults.standard
         let savedDate = defaults.string(forKey: ReviewSessionKeys.date)
         let ids = defaults.stringArray(forKey: ReviewSessionKeys.ids) ?? []
@@ -294,13 +489,23 @@ struct DailyReviewView: View {
             return
         }
 
-        var restored: [Mistake] = []
-        for id in ids {
-            guard let mistake = database.fetchMistake(id: id) else {
-                startNewSession()
-                return
+        var restored: [ReviewQueueItem] = []
+        for rawId in ids {
+            // 旧版会话只有错题裸 id，兼容恢复
+            if rawId.hasPrefix("c:") {
+                guard let card = database.fetchKnowledgeCard(id: String(rawId.dropFirst(2))) else {
+                    startNewSession()
+                    return
+                }
+                restored.append(.card(card))
+            } else {
+                let mistakeId = rawId.hasPrefix("m:") ? String(rawId.dropFirst(2)) : rawId
+                guard let mistake = database.fetchMistake(id: mistakeId) else {
+                    startNewSession()
+                    return
+                }
+                restored.append(.mistake(mistake))
             }
-            restored.append(mistake)
         }
 
         queue = restored
@@ -309,6 +514,7 @@ struct DailyReviewView: View {
         hintedCount = defaults.integer(forKey: ReviewSessionKeys.hinted)
         wrongCount = defaults.integer(forKey: ReviewSessionKeys.wrong)
         masteredNewCount = defaults.integer(forKey: ReviewSessionKeys.masteredNew)
+        planNote = defaults.string(forKey: ReviewSessionKeys.planNote) ?? ""
 
         assessedIndex = defaults.object(forKey: ReviewSessionKeys.assessedIndex) as? Int ?? -1
         if assessedIndex >= index {
@@ -319,13 +525,77 @@ struct DailyReviewView: View {
             }
             saveSession()
         }
+        resetCardState()
         let idsSet = Set(queue.map(\.id))
-        remainingDue = database.dueMistakes().filter { !idsSet.contains($0.id) }.count
+        remainingDue = allDueItems().filter { !idsSet.contains($0.id) }.count
         phase = .reviewing
     }
 
+    private func allDueItems() -> [ReviewQueueItem] {
+        database.dueMistakes().map(ReviewQueueItem.mistake)
+            + database.dueKnowledgeCards().map(ReviewQueueItem.card)
+    }
+
+    /// 科目均衡排队：按科目分桶轮转取（桶内到期早优先、错题卡片交错），
+    /// 总量上限 dailyLimit 与时长上限 dailyMinutes 任一到顶即停，剩余顺延。
+    private func balancedQueue(from items: [ReviewQueueItem]) -> [ReviewQueueItem] {
+        var buckets: [String: [ReviewQueueItem]] = [:]
+        for subject in Subject.allCases {
+            let subjectItems = items.filter { $0.subject == subject }
+            let mistakes = subjectItems.filter {
+                if case .mistake = $0 { return true }
+                return false
+            }.sorted { $0.dueDate < $1.dueDate }
+            let cards = subjectItems.filter {
+                if case .card = $0 { return true }
+                return false
+            }.sorted { $0.dueDate < $1.dueDate }
+            var merged: [ReviewQueueItem] = []
+            var mi = 0
+            var ci = 0
+            while mi < mistakes.count || ci < cards.count {
+                if mi < mistakes.count {
+                    merged.append(mistakes[mi])
+                    mi += 1
+                }
+                if ci < cards.count {
+                    merged.append(cards[ci])
+                    ci += 1
+                }
+            }
+            buckets[subject.rawValue] = merged
+        }
+
+        let limit = max(1, dailyLimit)
+        let minutesCap = max(5, dailyMinutes)
+        var result: [ReviewQueueItem] = []
+        var estimated = 0
+        var progressed = true
+        while result.count < limit && progressed {
+            progressed = false
+            for subject in Subject.allCases {
+                guard result.count < limit else { break }
+                guard var bucket = buckets[subject.rawValue], !bucket.isEmpty else { continue }
+                // 时长到顶就顺延（第一项无论如何先做）；桶内找能塞下的项，
+                // 避免大项挡住后面的知识点卡
+                let pickIndex = result.isEmpty ? 0 : bucket.firstIndex(where: {
+                    estimated + $0.estimatedMinutes <= minutesCap
+                })
+                guard let pickIndex else { continue }
+                let next = bucket[pickIndex]
+                bucket.remove(at: pickIndex)
+                buckets[subject.rawValue] = bucket
+                result.append(next)
+                estimated += next.estimatedMinutes
+                progressed = true
+            }
+        }
+        return result
+    }
+
     private func startNewSession() {
-        let due = database.dueMistakes()
+        streak = database.streakDays()
+        let due = allDueItems()
 
         guard !due.isEmpty else {
             queue = []
@@ -335,27 +605,44 @@ struct DailyReviewView: View {
             wrongCount = 0
             masteredNewCount = 0
             assessedIndex = -1
+            planNote = ""
             phase = .empty
             remainingDue = 0
             clearSavedSession()
             return
         }
 
-        let limit = max(1, dailyLimit)
-        queue = Array(due.prefix(limit))
+        queue = balancedQueue(from: due)
         remainingDue = due.count - queue.count
+        let mistakeCount = queue.filter {
+            if case .mistake = $0 { return true }
+            return false
+        }.count
+        let cardCount = queue.count - mistakeCount
+        let estimated = queue.reduce(0) { $0 + $1.estimatedMinutes }
+        let subjects = Set(queue.map(\.subject.rawValue)).count
+        planNote = "今日任务 \(queue.count) 项（错题 \(mistakeCount) + 知识点 \(cardCount)，\(subjects) 科均衡，约 \(estimated) 分钟"
+            + (remainingDue > 0 ? "；还有 \(remainingDue) 项顺延" : "") + "）"
         index = 0
         correctCount = 0
         hintedCount = 0
         wrongCount = 0
         masteredNewCount = 0
         assessedIndex = -1
+        resetCardState()
         phase = .reviewing
         saveSession()
     }
 
+    private func resetCardState() {
+        cardRevealed = false
+        cardAssessed = false
+        cardErrorText = ""
+    }
+
     private func advance() {
         index += 1
+        resetCardState()
 
         if index >= queue.count {
             finishSession()
@@ -364,12 +651,25 @@ struct DailyReviewView: View {
         }
     }
 
+    private func refreshSummaryStats() {
+        tomorrowDueCount = database.tomorrowDueCount()
+        streak = database.streakDays()
+        let stats = database.todayStats()
+        let mastered = max(0, stats.mistakeTotal - stats.notMasteredCount)
+        masterySummary = stats.mistakeTotal > 0
+            ? "错题共 \(stats.mistakeTotal) 道，未掌握 \(stats.notMasteredCount) 道，其余 \(mastered) 道复习中/已掌握；今日已复习 \(stats.reviewedTodayCount) 项。"
+            : "还没有错题记录。"
+        weakTop = Array(database.knowledgePointStats(subject: nil)
+            .filter { $0.notMasteredCount > 0 }
+            .prefix(5))
+    }
+
     private func finishSession() {
         DiagnosticLog.record(database: database, stage: "每日复习完成",
-                             message: "本轮 \(queue.count) 道，独立做对 \(correctCount)，提示后 \(hintedCount)，做错 \(wrongCount)")
+                             message: "本轮 \(queue.count) 项，会 \(correctCount)，模糊 \(hintedCount)，不会 \(wrongCount)")
         phase = .summary
-        remainingDue = database.dueMistakes().count
-        tomorrowDueCount = database.tomorrowDueCount()
+        remainingDue = allDueItems().count
+        refreshSummaryStats()
         clearSavedSession()
         ReminderService.refreshIfEnabled(dueCount: database.todayStats().dueCount)
     }
@@ -384,6 +684,7 @@ struct DailyReviewView: View {
         defaults.set(wrongCount, forKey: ReviewSessionKeys.wrong)
         defaults.set(masteredNewCount, forKey: ReviewSessionKeys.masteredNew)
         defaults.set(assessedIndex, forKey: ReviewSessionKeys.assessedIndex)
+        defaults.set(planNote, forKey: ReviewSessionKeys.planNote)
     }
 
     private func clearSavedSession() {
@@ -396,5 +697,6 @@ struct DailyReviewView: View {
         defaults.removeObject(forKey: ReviewSessionKeys.wrong)
         defaults.removeObject(forKey: ReviewSessionKeys.masteredNew)
         defaults.removeObject(forKey: ReviewSessionKeys.assessedIndex)
+        defaults.removeObject(forKey: ReviewSessionKeys.planNote)
     }
 }

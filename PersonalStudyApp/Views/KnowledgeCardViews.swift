@@ -483,21 +483,21 @@ struct KnowledgeCardDetailView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    assessButton(title: "记住了",
+                    assessButton(title: "会",
                                  preview: assessmentPreviews[.independent],
                                  icon: "checkmark.seal.fill",
                                  tint: .green) {
                         assess(.independent)
                     }
 
-                    assessButton(title: "还不熟",
+                    assessButton(title: "模糊",
                                  preview: assessmentPreviews[.hinted],
                                  icon: "arrow.counterclockwise",
                                  tint: .orange) {
                         assess(.hinted)
                     }
 
-                    assessButton(title: "没记住",
+                    assessButton(title: "不会",
                                  preview: assessmentPreviews[.wrong],
                                  icon: "xmark.circle.fill",
                                  tint: .red) {

@@ -2,6 +2,198 @@ import Foundation
 import CryptoKit
 import GRDB
 
+
+// MARK: - 阶段3：多接口地址（主+备用）与模型目录
+
+/// 一条接口线路。地址列表按优先级排序（第一个是主线路），
+/// 密钥按线路分别存钥匙串（ai_endpoint_key_<id>），不进 UserDefaults/备份。
+struct AIEndpoint: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var baseURL: String
+
+    var hostLabel: String {
+        URLComponents(string: baseURL)?.host ?? baseURL
+    }
+    var displayLabel: String {
+        name.isEmpty ? hostLabel : "\(name) · \(hostLabel)"
+    }
+}
+
+enum AIEndpointStore {
+    static func keychainKey(for endpoint: AIEndpoint) -> String {
+        "ai_endpoint_key_\(endpoint.id)"
+    }
+
+    static func key(for endpoint: AIEndpoint) -> String {
+        KeychainHelper.read(for: keychainKey(for: endpoint)) ?? ""
+    }
+
+    @discardableResult
+    static func saveKey(_ key: String, for endpoint: AIEndpoint) -> Bool {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            KeychainHelper.delete(for: keychainKey(for: endpoint))
+            return true
+        }
+        return KeychainHelper.save(trimmed, for: keychainKey(for: endpoint))
+    }
+
+    static func deleteKey(for endpoint: AIEndpoint) {
+        KeychainHelper.delete(for: keychainKey(for: endpoint))
+    }
+
+    /// 读取地址列表；首次（旧版单地址）自动迁移：旧地址变主线路，
+    /// 旧单密钥复制到主线路钥匙串（旧键保留不删，覆盖安装不丢）。
+    static func loadEndpoints() -> [AIEndpoint] {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: AISettingsKeys.endpoints),
+           let decoded = try? JSONDecoder().decode([AIEndpoint].self, from: data),
+           !decoded.isEmpty {
+            // 迁移兜底：主线路没密钥但旧单密钥还在且地址一致时补复制
+            if let first = decoded.first,
+               key(for: first).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let legacy = KeychainHelper.read(for: AISettingsKeys.apiKey),
+               !legacy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               normalizedBase(first.baseURL) == normalizedBase(defaults.string(forKey: AISettingsKeys.baseURL) ?? "") {
+                _ = saveKey(legacy, for: first)
+            }
+            return decoded
+        }
+        var legacyBase = (defaults.string(forKey: AISettingsKeys.baseURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if legacyBase.isEmpty { legacyBase = AIService.defaultBaseURL }
+        let primary = AIEndpoint(id: "primary", name: "主线路", baseURL: legacyBase)
+        if let legacyKey = KeychainHelper.read(for: AISettingsKeys.apiKey),
+           !legacyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = saveKey(legacyKey, for: primary)
+        }
+        saveEndpoints([primary])
+        return [primary]
+    }
+
+    static func saveEndpoints(_ endpoints: [AIEndpoint]) {
+        let defaults = UserDefaults.standard
+        let list = endpoints.isEmpty
+            ? [AIEndpoint(id: "primary", name: "主线路", baseURL: AIService.defaultBaseURL)]
+            : endpoints
+        if let data = try? JSONEncoder().encode(list) {
+            defaults.set(data, forKey: AISettingsKeys.endpoints)
+        }
+        // 同步旧单地址键，保持旧代码/旧备份语义一致
+        defaults.set(list[0].baseURL, forKey: AISettingsKeys.baseURL)
+    }
+
+    static func normalizedBase(_ base: String) -> String {
+        var s = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        if s.hasSuffix("/chat/completions") {
+            s = String(s.dropLast("/chat/completions".count))
+            while s.hasSuffix("/") { s.removeLast() }
+        }
+        return s
+    }
+
+    /// https 强制（本机调试地址除外，与 endpointURL 同规则）。
+    static func isValidBaseURL(_ base: String) -> Bool {
+        let s = normalizedBase(base)
+        guard let comps = URLComponents(string: s),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(), !host.isEmpty else { return false }
+        let isLocal = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        return scheme == "https" || (scheme == "http" && isLocal)
+    }
+}
+
+/// 模型选择项：拉取列表 + 内置预设合并去重，收藏置顶，
+/// 价格只标价格表里有的（未知模型不瞎标价）。
+struct AIModelOption: Identifiable, Equatable {
+    var name: String
+    var priceLabel: String?
+    var isFavorite: Bool
+    var isFetched: Bool
+    var id: String { name }
+}
+
+enum AIModelCatalog {
+    static func favorites() -> [String] {
+        UserDefaults.standard.stringArray(forKey: AISettingsKeys.favoriteModels) ?? []
+    }
+
+    static func toggleFavorite(_ name: String) {
+        var list = favorites()
+        if let idx = list.firstIndex(of: name) {
+            list.remove(at: idx)
+        } else {
+            list.insert(name, at: 0)
+        }
+        UserDefaults.standard.set(list, forKey: AISettingsKeys.favoriteModels)
+    }
+
+    static func cachedModels(forBase base: String) -> [String] {
+        let key = AIEndpointStore.normalizedBase(base)
+        guard let data = UserDefaults.standard.data(forKey: AISettingsKeys.cachedModelsByBase),
+              let dict = try? JSONDecoder().decode([String: [String]].self, from: data) else {
+            return []
+        }
+        return dict[key] ?? []
+    }
+
+    static func cachedAt(forBase base: String) -> Date? {
+        let key = AIEndpointStore.normalizedBase(base)
+        guard let data = UserDefaults.standard.data(forKey: AISettingsKeys.cachedModelsAtByBase),
+              let dict = try? JSONDecoder().decode([String: Double].self, from: data),
+              let ts = dict[key] else { return nil }
+        return Date(timeIntervalSince1970: ts)
+    }
+
+    static func saveCachedModels(_ models: [String], forBase base: String) {
+        let defaults = UserDefaults.standard
+        let key = AIEndpointStore.normalizedBase(base)
+        var dict: [String: [String]] = [:]
+        if let data = defaults.data(forKey: AISettingsKeys.cachedModelsByBase),
+           let old = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            dict = old
+        }
+        dict[key] = models
+        if let data = try? JSONEncoder().encode(dict) {
+            defaults.set(data, forKey: AISettingsKeys.cachedModelsByBase)
+        }
+        var atDict: [String: Double] = [:]
+        if let data = defaults.data(forKey: AISettingsKeys.cachedModelsAtByBase),
+           let old = try? JSONDecoder().decode([String: Double].self, from: data) {
+            atDict = old
+        }
+        atDict[key] = Date().timeIntervalSince1970
+        if let data = try? JSONEncoder().encode(atDict) {
+            defaults.set(data, forKey: AISettingsKeys.cachedModelsAtByBase)
+        }
+    }
+
+    /// 合并：收藏（按收藏顺序）→ 内置预设（原顺序）→ 拉取到的其余模型（字母序）。
+    static func options(presets: [AIModelPreset], fetched: [String]) -> [AIModelOption] {
+        let favs = favorites()
+        let fetchedSet = Set(fetched)
+        var seen = Set<String>()
+        var result: [AIModelOption] = []
+        func append(_ name: String) {
+            let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !n.isEmpty, !seen.contains(n) else { return }
+            seen.insert(n)
+            result.append(AIModelOption(
+                name: n,
+                priceLabel: AIService.preset(forModel: n)?.priceLabel,
+                isFavorite: favs.contains(n),
+                isFetched: fetchedSet.contains(n)
+            ))
+        }
+        for name in favs { append(name) }
+        for preset in presets { append(preset.name) }
+        for name in fetched.sorted() { append(name) }
+        return result
+    }
+}
+
 enum AIMode: String, CaseIterable {
     case guide = "引导模式"
     case direct = "直接答案"
@@ -16,19 +208,29 @@ struct AIConfig {
     var streaming: Bool
     var autoRouting: Bool = true
     var monthlyBudgetCredits: Int = 0
+    // 阶段3：当前线路（多接口地址按优先级，熔断自动切备用）
+    var endpointId: String = ""
+    var endpointName: String = ""
 
     static func load() -> AIConfig {
         let defaults = UserDefaults.standard
-        var baseURL = (defaults.string(forKey: AISettingsKeys.baseURL) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if baseURL.isEmpty { baseURL = AIService.defaultBaseURL }
+        // 多线路：优先第一条健康且有密钥的线路；主线路熔断时自动用备用，
+        // 熔断恢复后下一次 load 自动切回主线路。旧单地址/单密钥在此迁移。
+        let endpoints = AIEndpointStore.loadEndpoints()
+        let active = endpoints.first(where: {
+            AIService.isEndpointHealthy(id: $0.id) &&
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) ?? endpoints.first(where: {
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) ?? endpoints.first
+        let baseURL = active?.baseURL ?? AIService.defaultBaseURL
         var model = (defaults.string(forKey: AISettingsKeys.modelName) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if model.isEmpty { model = "gemini-3.5-flash" }
         let lightModel = (defaults.string(forKey: AISettingsKeys.lightModelName) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let apiKey = (KeychainHelper.read(for: AISettingsKeys.apiKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = active.map { AIEndpointStore.key(for: $0) }?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lightAPIKey = (KeychainHelper.read(for: AISettingsKeys.lightAPIKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let streaming = defaults.object(forKey: AISettingsKeys.streaming) as? Bool ?? true
@@ -42,7 +244,9 @@ struct AIConfig {
             lightAPIKey: lightAPIKey,
             streaming: streaming,
             autoRouting: autoRouting,
-            monthlyBudgetCredits: monthlyBudget
+            monthlyBudgetCredits: monthlyBudget,
+            endpointId: active?.id ?? "",
+            endpointName: active?.name ?? ""
         )
     }
 
@@ -189,6 +393,7 @@ enum AIService {
         AIModelPreset(name: "gpt-5.4-mini", inputPrice: 0.75, outputPrice: 4.50),
         AIModelPreset(name: "gpt-5.4-nano", inputPrice: 0.20, outputPrice: 1.25),
         AIModelPreset(name: "gpt-6-luna", inputPrice: 0.10, outputPrice: 0.50),
+        AIModelPreset(name: "gpt-6.3-astra", inputPrice: 8.00, outputPrice: 40.00, note: "参考价 2026-12-19"),
     ]
 
     static let lightModelPresets: [AIModelPreset] = [
@@ -272,14 +477,67 @@ enum AIService {
                 throw AIError.emptyResponse
             }
             let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: true) }
             return String(trimmed.prefix(50))
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {
             throw CancellationError()
         } catch let urlError as URLError {
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: false) }
             throw AIError.network(networkMessage(for: urlError))
         } catch {
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: false) }
+            throw error
+        }
+    }
+
+    /// 拉取账号可用模型：GET {base}/models（OpenAI 兼容格式 data[].id）。
+    /// 成功写入本地缓存；失败抛中文错误，调用方用缓存/内置预设兜底。
+    static func fetchModels(config: AIConfig) async throws -> [String] {
+        var base = AIEndpointStore.normalizedBase(config.baseURL)
+        // 地址只填到域名时与 endpointURL 一致补 /v1
+        if let comps = URLComponents(string: base), comps.path.isEmpty || comps.path == "/" {
+            base += "/v1"
+        }
+        guard AIEndpointStore.isValidBaseURL(base), let url = URL(string: base + "/models") else {
+            throw AIError.invalidBaseURL
+        }
+        guard !config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AIError.notConfigured
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 30
+        do {
+            let (data, response) = try await session.data(for: request)
+            try validateHTTP(response: response, data: data)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = json["data"] as? [[String: Any]] else {
+                throw AIError.emptyResponse
+            }
+            var seen = Set<String>()
+            var models: [String] = []
+            for item in items {
+                guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty, !seen.contains(id) else { continue }
+                seen.insert(id)
+                models.append(id)
+            }
+            guard !models.isEmpty else { throw AIError.emptyResponse }
+            AIModelCatalog.saveCachedModels(models, forBase: base)
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: true) }
+            return models
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: false) }
+            throw AIError.network(networkMessage(for: urlError))
+        } catch {
+            if !config.endpointId.isEmpty { recordEndpointOutcome(id: config.endpointId, success: false) }
             throw error
         }
     }
@@ -322,10 +580,15 @@ enum AIService {
         return config
     }
 
+    /// 价格表查询（主+轻量预设）；表外模型返回 nil，界面不瞎标价。
+    static func preset(forModel model: String) -> AIModelPreset? {
+        (mainModelPresets + lightModelPresets).first(where: { $0.name == model })
+    }
+
     /// 按价格表估算一次调用花费（积分）。缓存命中输入按一折估算；
     /// 价格表外的模型返回 nil（不瞎估）。
     static func estimatedCostCredits(model: String, usage: AIUsageInfo) -> Int? {
-        guard let preset = (mainModelPresets + lightModelPresets).first(where: { $0.name == model }) else {
+        guard let preset = preset(forModel: model) else {
             return nil
         }
         let cached = min(usage.cachedTokens, usage.promptTokens)
@@ -372,30 +635,63 @@ enum AIService {
         activeLock.unlock()
     }
 
-    // 熔断：连续最终失败 3 次后暂停 60 秒，防连环重试烧额度
-    private static var consecutiveFailures = 0
-    private static var circuitOpenUntil: Date?
+    // 熔断（阶段3 按线路）：每条线路连续最终失败 3 次后暂停 60 秒，
+    // 防连环重试烧额度；主线路熔断自动切备用，恢复后切回。
+    private static var endpointFailures: [String: Int] = [:]
+    private static var endpointOpenUntil: [String: Date] = [:]
     private static let circuitLock = NSLock()
 
-    private static func checkCircuit() throws {
+    static func isEndpointHealthy(id: String) -> Bool {
         circuitLock.lock()
         defer { circuitLock.unlock() }
-        if let until = circuitOpenUntil, Date() < until {
-            throw AIError.circuitOpen
-        }
+        if let until = endpointOpenUntil[id], Date() < until { return false }
+        return true
     }
 
-    private static func recordOutcome(success: Bool) {
+    static func endpointStatusText(id: String) -> String {
+        circuitLock.lock()
+        defer { circuitLock.unlock() }
+        if let until = endpointOpenUntil[id], Date() < until {
+            let secs = max(1, Int(until.timeIntervalSinceNow.rounded()))
+            return "熔断中，约 \(secs) 秒后恢复"
+        }
+        let failures = endpointFailures[id] ?? 0
+        return failures > 0 ? "连续失败 \(failures) 次" : "正常"
+    }
+
+    /// 界面明示当前线路：第一条健康且有密钥的线路；全熔断时明说。
+    static func currentRouteLabel() -> String {
+        let endpoints = AIEndpointStore.loadEndpoints()
+        if let active = endpoints.first(where: {
+            isEndpointHealthy(id: $0.id) &&
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            let isPrimary = endpoints.first?.id == active.id
+            return "当前线路：\(active.displayLabel)\(isPrimary ? "" : "（备用）")"
+        }
+        if endpoints.contains(where: {
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return "当前线路：全部线路熔断中，稍后自动恢复"
+        }
+        return "当前线路：还没填密钥"
+    }
+
+    static func recordEndpointOutcome(id: String, success: Bool) {
+        guard !id.isEmpty else { return }
         circuitLock.lock()
         defer { circuitLock.unlock() }
         if success {
-            consecutiveFailures = 0
-            circuitOpenUntil = nil
+            endpointFailures[id] = 0
+            endpointOpenUntil[id] = nil
+            UserDefaults.standard.set(id, forKey: AISettingsKeys.lastUsedEndpointId)
         } else {
-            consecutiveFailures += 1
-            if consecutiveFailures >= 3 {
-                circuitOpenUntil = Date().addingTimeInterval(60)
-                consecutiveFailures = 0
+            let failures = (endpointFailures[id] ?? 0) + 1
+            if failures >= 3 {
+                endpointOpenUntil[id] = Date().addingTimeInterval(60)
+                endpointFailures[id] = 0
+            } else {
+                endpointFailures[id] = failures
             }
         }
     }
@@ -435,6 +731,7 @@ enum AIService {
                 let database = dbBox.value
                 var slotHeld = false
                 var inFlightKey: String?
+                var attemptedEndpointIds: [String] = []
                 do {
                     guard config.isConfigured else { throw AIError.notConfigured }
 
@@ -494,8 +791,26 @@ enum AIService {
                         }
                     }
 
-                    // ③ 熔断检查
-                    try checkCircuit()
+                    // ③ 熔断检查（按线路）：候选线路全熔断才停；
+                    // 配置与地址列表对不上时只用配置本身一条（不擅自切线路）
+                    let allEndpoints = AIEndpointStore.loadEndpoints()
+                    let configMatchesList = allEndpoints.contains(where: { $0.id == config.endpointId })
+                        || allEndpoints.contains(where: {
+                            AIEndpointStore.normalizedBase($0.baseURL) == AIEndpointStore.normalizedBase(config.baseURL)
+                        })
+                    let candidateEndpoints: [AIEndpoint] = configMatchesList
+                        ? allEndpoints.filter {
+                            isEndpointHealthy(id: $0.id) &&
+                            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          }
+                        : []
+                    if configMatchesList && candidateEndpoints.isEmpty {
+                        throw AIError.circuitOpen
+                    }
+                    if !configMatchesList && !config.endpointId.isEmpty
+                        && !isEndpointHealthy(id: config.endpointId) {
+                        throw AIError.circuitOpen
+                    }
 
                     // ④ 预算闸门：本月估算花费达到预算就停，中文说清
                     if config.monthlyBudgetCredits > 0 {
@@ -510,18 +825,46 @@ enum AIService {
                     try await acquireSlot(exempt: exempt)
                     slotHeld = !exempt
 
-                    // ③ 重试退避 + 失败降级换模型（已出字不重试，防重复计费/重复内容）
+                    // ③ 重试退避 + 失败降级换模型 + 线路切换
+                    // （已出字不重试，防重复计费/重复内容；原有顺序不变，
+                    //  当前线路试完再按优先级试备用线路，密钥用备用线路自己的）
                     let fallback = routed.model != config.model ? config : lightConfig(from: config)
-                    var attempts: [(cfg: AIConfig, delay: Double)] = [(routed, 0), (routed, 0.8)]
-                    // allowModelFallback=false（如图片转写）：轻量模型未必看得懂图，
-                    // 只重试主模型，失败由调用方降级到本地结果，不换模型瞎试。
-                    if allowModelFallback && fallback.model != routed.model {
-                        attempts.append((fallback, 2.0))
+                    var attempts: [(cfg: AIConfig, delay: Double, endpointId: String)] = []
+                    if candidateEndpoints.isEmpty {
+                        attempts = [(routed, 0, config.endpointId), (routed, 0.8, config.endpointId)]
+                        if allowModelFallback && fallback.model != routed.model {
+                            attempts.append((fallback, 2.0, config.endpointId))
+                        }
+                    } else {
+                        for (endpointIndex, endpoint) in candidateEndpoints.enumerated() {
+                            let isCurrent = endpoint.id == config.endpointId
+                                || AIEndpointStore.normalizedBase(endpoint.baseURL)
+                                    == AIEndpointStore.normalizedBase(config.baseURL)
+                            func onEndpoint(_ base: AIConfig) -> AIConfig {
+                                if isCurrent && endpointIndex == 0 { return base }
+                                var c = base
+                                c.baseURL = endpoint.baseURL
+                                c.apiKey = AIEndpointStore.key(for: endpoint)
+                                c.endpointId = endpoint.id
+                                c.endpointName = endpoint.name
+                                return c
+                            }
+                            if endpointIndex == 0 {
+                                attempts.append((onEndpoint(routed), 0, endpoint.id))
+                                attempts.append((onEndpoint(routed), 0.8, endpoint.id))
+                            } else {
+                                attempts.append((onEndpoint(routed), 2.0, endpoint.id))
+                            }
+                            if allowModelFallback && fallback.model != routed.model {
+                                attempts.append((onEndpoint(fallback), 2.0, endpoint.id))
+                            }
+                        }
                     }
 
                     var fullText = ""
                     var usage: AIUsageInfo?
                     var usedModel = routed.model
+                    var usedEndpointId = ""
                     var lastError: Error?
 
                     for (index, attempt) in attempts.enumerated() {
@@ -529,6 +872,9 @@ enum AIService {
                             try await Task.sleep(nanoseconds: UInt64(attempt.delay * 1_000_000_000))
                         }
                         var yieldedAny = false
+                        if !attempt.endpointId.isEmpty && !attemptedEndpointIds.contains(attempt.endpointId) {
+                            attemptedEndpointIds.append(attempt.endpointId)
+                        }
                         do {
                             let result = try await performRequest(
                                 config: attempt.cfg,
@@ -543,6 +889,7 @@ enum AIService {
                             fullText = result.text
                             usage = result.usage
                             usedModel = attempt.cfg.model
+                            usedEndpointId = attempt.endpointId
                             lastError = nil
                             break
                         } catch is CancellationError {
@@ -552,16 +899,24 @@ enum AIService {
                         } catch {
                             lastError = error
                             let isLast = index == attempts.count - 1
-                            if yieldedAny || isLast || !isRetryable(error) {
+                            // 下一试是备用线路时，密钥无效/地址不对这类
+                            // 本线路专属错误也切线路试（不只重试类错误）
+                            let laterHasOtherEndpoint = !isLast
+                                && attempts[(index + 1)...].contains(where: { $0.endpointId != attempt.endpointId })
+                            if yieldedAny || isLast || (!isRetryable(error) && !laterHasOtherEndpoint) {
                                 throw error
                             }
-                            // 否则退避后重试/降级
+                            // 否则退避后重试/降级/切备用线路
                         }
                     }
                     if let lastError { throw lastError }
                     if fullText.isEmpty { throw AIError.emptyResponse }
 
-                    recordOutcome(success: true)
+                    // 线路健康记账：成功的线路清零，前面失败的线路各记一次
+                    for endpointId in attemptedEndpointIds where endpointId != usedEndpointId {
+                        recordEndpointOutcome(id: endpointId, success: false)
+                    }
+                    recordEndpointOutcome(id: usedEndpointId, success: true)
 
                     if useCache {
                         let now = Date()
@@ -620,16 +975,25 @@ enum AIService {
                     } else {
                         finalError = error
                     }
-                    // 预算/熔断/未配置不计入熔断失败数
+                    // 预算/熔断/未配置不计入线路熔断失败数；
+                    // 其余失败给试过的每条线路各记一次（连续 3 次熔断切备用）
+                    var countsTowardCircuit = true
                     if let aiError = finalError as? AIError {
                         switch aiError {
                         case .budgetExceeded, .circuitOpen, .notConfigured, .invalidBaseURL:
-                            break
+                            countsTowardCircuit = false
                         default:
-                            recordOutcome(success: false)
+                            break
                         }
-                    } else {
-                        recordOutcome(success: false)
+                    }
+                    if countsTowardCircuit {
+                        if attemptedEndpointIds.isEmpty {
+                            recordEndpointOutcome(id: config.endpointId, success: false)
+                        } else {
+                            for endpointId in attemptedEndpointIds {
+                                recordEndpointOutcome(id: endpointId, success: false)
+                            }
+                        }
                     }
                     let errorMessage = chineseErrorMessage(finalError)
                     database.aiLogUsage(

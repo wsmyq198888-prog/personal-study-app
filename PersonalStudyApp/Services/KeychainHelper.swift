@@ -83,4 +83,10 @@ enum AISettingsKeys {
     // API 层改进：自动模型路由开关、月预算（积分，0=不限）
     static let autoRouting = "ai_auto_routing_enabled"
     static let monthlyBudgetCredits = "ai_monthly_budget_credits"
+    // 阶段3·多接口与模型目录：地址列表/收藏/拉取缓存/当前线路（密钥仍只存钥匙串）
+    static let endpoints = "ai_endpoints_v1"
+    static let favoriteModels = "ai_favorite_models_v1"
+    static let cachedModelsByBase = "ai_cached_models_by_base_v1"
+    static let cachedModelsAtByBase = "ai_cached_models_at_by_base_v1"
+    static let lastUsedEndpointId = "ai_last_used_endpoint_id"
 }

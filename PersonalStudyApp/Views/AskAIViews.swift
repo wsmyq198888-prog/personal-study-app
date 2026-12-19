@@ -163,7 +163,7 @@ struct AskAIView: View {
             config = AIConfig.load()
         }) {
             NavigationStack {
-                SettingsView()
+                AISettingsView()
             }
         }
         .sheet(isPresented: $showCamera) {
@@ -249,7 +249,7 @@ struct AskAIView: View {
             }
             Button("稍后再说", role: .cancel) {}
         } message: {
-            Text("问 AI 需要先在设置里填写 B.AI 密钥（接口地址和模型已预填）。配置好就能拍题、打字和基于资料提问。")
+            Text("问 AI 需要先在「AI 接口」里填写密钥（接口地址和模型已预填）。配置好就能拍题、打字和基于资料提问。")
         }
         .navigationTitle("问 AI")
         .navigationBarTitleDisplayMode(.inline)

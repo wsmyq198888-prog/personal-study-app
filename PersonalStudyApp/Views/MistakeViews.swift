@@ -1528,17 +1528,17 @@ struct MistakeRedoView: View {
         let previews = FSRSScheduler.previewLabels(for: mistake.fsrsState)
         return VStack(spacing: 8) {
             HStack(spacing: 10) {
-                mistakeAssessmentButton("独立做对", preview: previews[.independent], color: .green) {
+                mistakeAssessmentButton("会", preview: previews[.independent], color: .green) {
                     submitReview(.independent)
                 }
-                mistakeAssessmentButton("提示后做对", preview: previews[.hinted], color: .orange) {
+                mistakeAssessmentButton("模糊", preview: previews[.hinted], color: .orange) {
                     submitReview(.hinted)
                 }
-                mistakeAssessmentButton("做错", preview: previews[.wrong], color: .red) {
+                mistakeAssessmentButton("不会", preview: previews[.wrong], color: .red) {
                     submitReview(.wrong)
                 }
             }
-            Text("按钮下方是选了之后下次复习的时间，难题排得密、易题拉得长。")
+            Text("会 = 独立做对，模糊 = 提示后做对，不会 = 做错。按钮下方是下次复习时间，难题排得密、易题拉得长。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

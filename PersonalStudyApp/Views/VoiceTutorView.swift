@@ -76,6 +76,10 @@ final class VoiceTutorController: NSObject, ObservableObject {
     private var spokenNormalizedAll: String = ""
     private var pickerPausedSpeaking = false
     private var started = false
+    // 阶段3·语音量化：说完时刻/首声已记/打断判定时刻，自动计时落记录
+    private var lastPartialAt: Date?
+    private var speechEndedAt: Date?
+    private var firstVoiceRecordedThisTurn = true
     private var interruptionObserver: NSObjectProtocol?
 
     init(questionText: String, imageData: Data?, subject: Subject?, sourceMistakeId: String?, database: AppDatabase) {
@@ -90,9 +94,14 @@ final class VoiceTutorController: NSObject, ObservableObject {
             Task { @MainActor in
                 guard let self, !self.isMuted,
                       self.state == .speaking || self.state == .thinking else { return }
+                let interruptDetectedAt = Date()
                 // VAD 判定用户开口：立刻停朗读/生成转聆听，
                 // 用户这句由常开识别接住（比等识别出字再打断快约半秒）
                 self.interrupt(manual: false)
+                VoiceTestStore.add(VoiceTestRecord(
+                    kind: "interrupt",
+                    seconds: Date().timeIntervalSince(interruptDetectedAt),
+                    note: "VAD开口判定→停声"))
             }
         }
         vadEngine.onSpeechStart = { [weak self] in
@@ -582,7 +591,12 @@ final class VoiceTutorController: NSObject, ObservableObject {
             }
             if isStop || heard.count >= 3 {
                 // 语音打断：立刻停朗读与生成，用户这句作为新一轮输入
+                let interruptDetectedAt = Date()
                 interrupt(manual: false)
+                VoiceTestStore.add(VoiceTestRecord(
+                    kind: "interrupt",
+                    seconds: Date().timeIntervalSince(interruptDetectedAt),
+                    note: "文本判定→停声"))
                 partialText = trimmed
                 scheduleSilenceFinalize()
             }
@@ -591,6 +605,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
 
         guard state == .listening else { return }
         partialText = trimmed
+        lastPartialAt = Date()
         // 用户一开口就预热连接（不提前发请求），说完发请求时连接已就绪
         if !prewarmedThisUtterance {
             prewarmedThisUtterance = true
@@ -622,6 +637,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         guard !text.isEmpty, state == .listening else { return }
         partialText = ""
         prewarmedThisUtterance = false
+        speechEndedAt = lastPartialAt ?? Date()
+        firstVoiceRecordedThisTurn = false
         lastFinalizedNormalized = normalized(text)
         lastFinalizedAt = Date()
         // 轻震动确认「听到了」，界面立刻切思考中，等待可感知
@@ -677,6 +694,17 @@ final class VoiceTutorController: NSObject, ObservableObject {
         maybeFinishSpeaking()
     }
 
+    /// 首声时刻：系统声音 didStart / 真人包首片排队时记首字延迟（每轮一次）。
+    private func markFirstVoiceIfNeeded() {
+        guard !firstVoiceRecordedThisTurn, let ended = speechEndedAt else { return }
+        firstVoiceRecordedThisTurn = true
+        let seconds = Date().timeIntervalSince(ended)
+        if seconds >= 0 && seconds < 120 {
+            VoiceTestStore.add(VoiceTestRecord(kind: "firstVoice", seconds: seconds,
+                                               note: "说完→出声"))
+        }
+    }
+
     private func enqueueChunk(_ text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.count >= 2 else { return }
@@ -717,6 +745,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 self.kokoroChunks[chunkId]?.scheduled += 1
                 if firstBuffer {
                     firstBuffer = false
+                    self.markFirstVoiceIfNeeded()
                     if !self.pendingOriginalTexts.isEmpty {
                         self.currentOriginalText = self.pendingOriginalTexts.removeFirst()
                         self.currentSpokenText = self.currentOriginalText
@@ -875,6 +904,7 @@ final class RecognitionRequestBox: @unchecked Sendable {
 extension VoiceTutorController: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         Task { @MainActor in
+            self.markFirstVoiceIfNeeded()
             if !self.pendingOriginalTexts.isEmpty {
                 self.currentOriginalText = self.pendingOriginalTexts.removeFirst()
                 self.currentSpokenText = self.currentOriginalText
