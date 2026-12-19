@@ -1051,7 +1051,7 @@ struct MistakeDetailView: View {
 
     private var mistakeNextReviewText: String {
         if mistake.mastery == MasteryStatus.mastered {
-            return "已掌握"
+            return "已掌握 · \(mistakeFormatMonthDay(mistake.nextReviewDate))巩固"
         }
         return "下次复习 \(mistakeFormatMonthDay(mistake.nextReviewDate))"
     }
@@ -1304,30 +1304,43 @@ struct MistakeRedoView: View {
     }
 
     private var mistakeAssessmentRow: some View {
-        HStack(spacing: 10) {
-            mistakeAssessmentButton("独立做对", color: .green) {
-                submitReview(.independent)
+        let previews = FSRSScheduler.previewLabels(for: mistake.fsrsState)
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                mistakeAssessmentButton("独立做对", preview: previews[.independent], color: .green) {
+                    submitReview(.independent)
+                }
+                mistakeAssessmentButton("提示后做对", preview: previews[.hinted], color: .orange) {
+                    submitReview(.hinted)
+                }
+                mistakeAssessmentButton("做错", preview: previews[.wrong], color: .red) {
+                    submitReview(.wrong)
+                }
             }
-            mistakeAssessmentButton("提示后做对", color: .orange) {
-                submitReview(.hinted)
-            }
-            mistakeAssessmentButton("做错", color: .red) {
-                submitReview(.wrong)
-            }
+            Text("按钮下方是选了之后下次复习的时间，难题排得密、易题拉得长。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    private func mistakeAssessmentButton(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
+    private func mistakeAssessmentButton(_ title: String, preview: String?, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(color)
-                )
+            VStack(spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                if let preview {
+                    Text(preview)
+                        .font(.caption2)
+                        .opacity(0.85)
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(color)
+            )
         }
         .buttonStyle(PressableButtonStyle())
         .disabled(submitting || submitted)
@@ -1339,9 +1352,14 @@ struct MistakeRedoView: View {
                 Text(mistakeFeedbackTitle)
                     .font(.headline)
                 if let updated = resultMistake {
-                    Text("当前间隔 \(updated.intervalDays) 天")
+                    Text("下次复习 \(mistakeFormatMonthDay(updated.nextReviewDate))（\(FSRSScheduler.intervalLabel(days: updated.intervalDays))）")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if let hint = FSRSScheduler.difficultyHint(difficulty: updated.fsrsDifficulty) {
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1351,9 +1369,9 @@ struct MistakeRedoView: View {
     private var mistakeFeedbackTitle: String {
         guard let updated = resultMistake else { return "已完成" }
         if updated.mastery == MasteryStatus.mastered {
-            return "已掌握"
+            return "已掌握，间隔会拉长巩固"
         }
-        return "下次复习 \(mistakeFormatMonthDay(updated.nextReviewDate))"
+        return "已排好下次复习"
     }
 
     private var mistakeFinishButton: some View {

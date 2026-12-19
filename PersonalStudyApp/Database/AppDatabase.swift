@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 7
+    static let schemaVersion = 8
 
     init() {
         do {
@@ -354,6 +354,76 @@ final class AppDatabase: ObservableObject {
             // API 层改进：提示缓存命中 token（用量统计/花费估算）
             try db.alter(table: "ai_usage_logs") { t in
                 t.add(column: "cachedTokens", .integer).notNull().defaults(to: 0)
+            }
+        }
+
+        migrator.registerMigration("v8") { db in
+            // FSRS-6 智能复习：错题/知识卡加记忆状态字段 + 知识卡复习日志表。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份 study.sqlite（含 WAL）。
+            for table in ["mistakes", "knowledge_cards"] {
+                try db.alter(table: table) { t in
+                    t.add(column: "fsrsStability", .double).notNull().defaults(to: 0.0)
+                    t.add(column: "fsrsDifficulty", .double).notNull().defaults(to: 0.0)
+                    t.add(column: "fsrsCardState", .integer).notNull().defaults(to: 0)
+                    t.add(column: "fsrsReps", .integer).notNull().defaults(to: 0)
+                    t.add(column: "fsrsLapses", .integer).notNull().defaults(to: 0)
+                    t.add(column: "fsrsScheduledDays", .double).notNull().defaults(to: 0.0)
+                    t.add(column: "fsrsElapsedDays", .double).notNull().defaults(to: 0.0)
+                    t.add(column: "fsrsLearningSteps", .integer).notNull().defaults(to: 0)
+                }
+            }
+            try db.create(table: "knowledge_card_review_logs") { t in
+                t.column("id", .text).primaryKey()
+                t.column("cardId", .text).references("knowledge_cards", onDelete: .cascade)
+                t.column("reviewedAt", .datetime)
+                t.column("resultRaw", .text)
+                t.column("note", .text)
+            }
+            // 老数据平滑迁移：按旧间隔/复习次数估算初始记忆状态，
+            // nextReviewDate 不动，用户看到的到期日不跳变；没复习过的保持新卡。
+            let mistakeRows = try Row.fetchAll(db, sql: """
+                SELECT id, intervalDays, reviewCount, consecutiveCorrect, wrongCount,
+                       masteryRaw, lastReviewDate, nextReviewDate FROM mistakes
+                """)
+            for row in mistakeRows {
+                let estimated = FSRSScheduler.estimate(
+                    intervalDays: row["intervalDays"] ?? 1,
+                    reviewCount: row["reviewCount"] ?? 0,
+                    consecutiveCorrect: row["consecutiveCorrect"] ?? 0,
+                    wrongCount: row["wrongCount"] ?? 1,
+                    mastered: (row["masteryRaw"] as String?) == MasteryStatus.mastered.rawValue,
+                    lastReview: row["lastReviewDate"],
+                    due: row["nextReviewDate"] ?? Date())
+                guard estimated.stability > 0 else { continue }
+                try db.execute(sql: """
+                    UPDATE mistakes SET fsrsStability = ?, fsrsDifficulty = ?, fsrsCardState = ?,
+                    fsrsReps = ?, fsrsLapses = ?, fsrsScheduledDays = ? WHERE id = ?
+                    """, arguments: [estimated.stability, estimated.difficulty, estimated.cardState,
+                                     estimated.reps, estimated.lapses, estimated.scheduledDays,
+                                     row["id"] as String? ?? ""])
+            }
+            let cardRows = try Row.fetchAll(db, sql: """
+                SELECT id, intervalDays, consecutiveCorrect, masteryRaw,
+                       lastReviewDate, nextReviewDate FROM knowledge_cards
+                """)
+            for row in cardRows {
+                let lastReview: Date? = row["lastReviewDate"]
+                let consecutive: Int = row["consecutiveCorrect"] ?? 0
+                let estimated = FSRSScheduler.estimate(
+                    intervalDays: row["intervalDays"] ?? 1,
+                    reviewCount: lastReview == nil ? 0 : max(consecutive, 1),
+                    consecutiveCorrect: consecutive,
+                    wrongCount: 1,
+                    mastered: (row["masteryRaw"] as String?) == MasteryStatus.mastered.rawValue,
+                    lastReview: lastReview,
+                    due: row["nextReviewDate"] ?? Date())
+                guard estimated.stability > 0 else { continue }
+                try db.execute(sql: """
+                    UPDATE knowledge_cards SET fsrsStability = ?, fsrsDifficulty = ?, fsrsCardState = ?,
+                    fsrsReps = ?, fsrsLapses = ?, fsrsScheduledDays = ? WHERE id = ?
+                    """, arguments: [estimated.stability, estimated.difficulty, estimated.cardState,
+                                     estimated.reps, estimated.lapses, estimated.scheduledDays,
+                                     row["id"] as String? ?? ""])
             }
         }
 

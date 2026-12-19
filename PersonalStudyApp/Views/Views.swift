@@ -1094,8 +1094,13 @@ struct MistakesView: View {
     }
 
     private func dueLabel(_ mistake: Mistake) -> String {
-        if mistake.mastery == .mastered { return "已掌握" }
         let calendar = Calendar.current
+        if mistake.mastery == .mastered && mistake.nextReviewDate >= calendar.startOfDay(for: Date()) {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "已掌握·M月d日巩固"
+            return formatter.string(from: mistake.nextReviewDate)
+        }
         if calendar.isDateInToday(mistake.nextReviewDate) || mistake.nextReviewDate < calendar.startOfDay(for: Date()) {
             return "今天待复习"
         }
@@ -1109,7 +1114,7 @@ struct MistakesView: View {
         if isFiltering {
             return "换个筛选或搜索词试试，也可以直接录入一道新错题。"
         }
-        return "把做错的题拍下来录入，标好错因，这里会按 1/3/7/14/30 天间隔排好复习。"
+        return "把做错的题拍下来录入，标好错因，智能复习会按难度排期：难题多见、易题拉长。"
     }
 
     private func setFilter(_ newFilter: MistakeFilter) {

@@ -464,6 +464,10 @@ struct KnowledgeCardDetailView: View {
 
     // MARK: 自评
 
+    private var assessmentPreviews: [ReviewResult: String] {
+        FSRSScheduler.previewLabels(for: card.fsrsState)
+    }
+
     private var assessmentCard: some View {
         GlassCard(radius: 18,
                   padding: 16,
@@ -474,21 +478,30 @@ struct KnowledgeCardDetailView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
 
-                Text("根据刚才的回忆情况选择，复习间隔会自动调整。")
+                Text("根据刚才的回忆情况选择，按钮下方是下次复习时间；难题排得密、易题拉得长。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 12) {
-                    assessButton(title: "还不熟",
-                                 icon: "arrow.counterclockwise",
-                                 tint: .orange) {
-                        assess(.reviewing)
-                    }
-
+                HStack(spacing: 10) {
                     assessButton(title: "记住了",
+                                 preview: assessmentPreviews[.independent],
                                  icon: "checkmark.seal.fill",
                                  tint: .green) {
-                        assess(.mastered)
+                        assess(.independent)
+                    }
+
+                    assessButton(title: "还不熟",
+                                 preview: assessmentPreviews[.hinted],
+                                 icon: "arrow.counterclockwise",
+                                 tint: .orange) {
+                        assess(.hinted)
+                    }
+
+                    assessButton(title: "没记住",
+                                 preview: assessmentPreviews[.wrong],
+                                 icon: "xmark.circle.fill",
+                                 tint: .red) {
+                        assess(.wrong)
                     }
                 }
 
@@ -507,15 +520,23 @@ struct KnowledgeCardDetailView: View {
     }
 
     private func assessButton(title: String,
+                              preview: String?,
                               icon: String,
                               tint: Color,
                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.footnote.weight(.semibold))
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
+            VStack(spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: icon)
+                        .font(.footnote.weight(.semibold))
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                }
+                if let preview {
+                    Text(preview)
+                        .font(.caption2)
+                        .opacity(0.85)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
@@ -610,44 +631,16 @@ struct KnowledgeCardDetailView: View {
         }
     }
 
-    private func assess(_ status: MasteryStatus) {
-        var updated = card
-        let now = Date()
-        let intervals: [Int] = [1, 3, 7, 14, 30]
-
-        updated.masteryRaw = status.rawValue
-        updated.lastReviewDate = now
-
-        if status == .mastered {
-            let current = updated.intervalDays
-            var nextIndex = intervals.count - 1
-            if let exactIndex = intervals.firstIndex(of: current) {
-                nextIndex = min(exactIndex + 1, intervals.count - 1)
-            } else if let greaterIndex = intervals.firstIndex(where: { $0 > current }) {
-                nextIndex = greaterIndex
-            } else {
-                nextIndex = intervals.count - 1
-            }
-            updated.intervalDays = intervals[nextIndex]
-            updated.consecutiveCorrect = updated.consecutiveCorrect + 1
-        } else {
-            updated.intervalDays = 1
-            updated.consecutiveCorrect = 0
-        }
-
-        updated.nextReviewDate = Calendar.current.date(byAdding: .day, value: updated.intervalDays, to: now) ?? now
-        updated.updatedAt = now
-
+    private func assess(_ result: ReviewResult) {
         do {
-            try database.updateKnowledgeCard(updated)
+            let updated = try database.applyCardReview(cardId: card.id, result: result)
             database.bumpDataVersion()
-
+            let hint = FSRSScheduler.difficultyHint(difficulty: updated.fsrsDifficulty)
             withAnimation(AppTheme.standardSpring) {
                 card = updated
                 hasRevealed = true
-                assessmentMessage = status == .mastered
-                    ? "已标记为已掌握，\(updated.intervalDays) 天后再复习"
-                    : "已加入复习中，明天再来一次"
+                assessmentMessage = "下次复习 \(kcDayLabel(updated.nextReviewDate))（\(FSRSScheduler.intervalLabel(days: updated.intervalDays))）"
+                    + (hint.map { "。\($0)" } ?? "")
             }
         } catch {
             errorMessage = "更新失败：\(error.localizedDescription)"

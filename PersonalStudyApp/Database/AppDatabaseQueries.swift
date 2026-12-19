@@ -10,7 +10,7 @@ extension AppDatabase {
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
 
             var stats = TodayStats()
-            stats.dueCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ?", arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])) ?? 0
+            stats.dueCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
             stats.mistakeTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes")) ?? 0
             stats.notMasteredCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE masteryRaw = ?", arguments: ["未掌握"])) ?? 0
             stats.materialTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM materials")) ?? 0
@@ -116,9 +116,8 @@ extension AppDatabase {
             let calendar = Calendar.current
             let todayStart = calendar.startOfDay(for: Date())
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
-            sql += " AND nextReviewDate < ? AND masteryRaw <> ?"
+            sql += " AND nextReviewDate < ?"
             args.append(tomorrowStart)
-            args.append(MasteryStatus.mastered.rawValue)
         }
 
         if let errorReason {
@@ -186,9 +185,9 @@ extension AppDatabase {
         }) ?? []
     }
 
-    /// 记录一次重做自评并按间隔规则更新掌握状态。
-    /// 间隔 1/3/7/14/30：独立做对升一档；提示后做对保持；做错重置 1 天。
-    /// 连续两次独立做对且两次间隔 >= 3 天判定已掌握。
+    /// 记录一次重做自评，FSRS-6 按记忆状态排下次复习（难题加密、易题拉长）。
+    /// 三档映射：做错=again / 提示后做对=hard / 独立做对=good。
+    /// FSRS 计算失败时兜底明天再复习，复习记录照常落库，绝不丢。
     func applyReview(mistakeId: String, result: ReviewResult, timeSeconds: Int) throws -> Mistake {
         try write { db in
             guard var mistake = try Mistake.fetchOne(db, key: mistakeId) else {
@@ -196,14 +195,28 @@ extension AppDatabase {
             }
             let now = Date()
             let calendar = Calendar.current
-            let intervals = [1, 3, 7, 14, 30]
-            let previousReviewDate = mistake.lastReviewDate
+            mistake.estimateFSRSIfNeeded()
+
+            let scheduled = FSRSScheduler.apply(result: result, to: mistake.fsrsState, now: now)
+            if let scheduled {
+                mistake.fsrsState = scheduled
+            } else {
+                mistake.intervalDays = 1
+                mistake.nextReviewDate = calendar.date(byAdding: .day, value: 1,
+                                                       to: calendar.startOfDay(for: now)) ?? now
+            }
+            mistake.masteryRaw = FSRSScheduler.mastery(stability: mistake.fsrsStability,
+                                                       result: result).rawValue
 
             var log = ReviewLog()
             log.mistakeId = mistakeId
             log.reviewedAt = now
             log.resultRaw = result.rawValue
             log.timeSeconds = max(0, timeSeconds)
+            // 记下 FSRS 状态，为将来离线优化参数攒数据
+            log.note = String(format: "FSRS %@ S=%.2f D=%.2f due=%dd",
+                              FSRSScheduler.rating(for: result).stringValue,
+                              mistake.fsrsStability, mistake.fsrsDifficulty, mistake.intervalDays)
             try log.insert(db)
 
             // 接通打卡表：当天有复习就记一行，分钟数累加
@@ -225,42 +238,53 @@ extension AppDatabase {
             mistake.totalTimeSeconds += max(0, timeSeconds)
             mistake.lastReviewDate = now
             mistake.updatedAt = now
-
             switch result {
             case .independent:
                 mistake.consecutiveCorrect += 1
-                let gapDays: Int
-                if let previousReviewDate {
-                    gapDays = calendar.dateComponents([.day], from: calendar.startOfDay(for: previousReviewDate), to: calendar.startOfDay(for: now)).day ?? 0
-                } else {
-                    gapDays = 0
-                }
-                if mistake.consecutiveCorrect >= 2 && gapDays >= 3 {
-                    mistake.masteryRaw = MasteryStatus.mastered.rawValue
-                    mistake.intervalDays = 30
-                } else {
-                    if mistake.masteryRaw == MasteryStatus.notMastered.rawValue {
-                        mistake.masteryRaw = MasteryStatus.reviewing.rawValue
-                    }
-                    let currentIndex = intervals.firstIndex(of: mistake.intervalDays) ?? 0
-                    mistake.intervalDays = intervals[min(currentIndex + 1, intervals.count - 1)]
-                }
             case .hinted:
                 mistake.consecutiveCorrect = 0
-                if mistake.masteryRaw != MasteryStatus.mastered.rawValue {
-                    mistake.masteryRaw = MasteryStatus.reviewing.rawValue
-                }
-                if !intervals.contains(mistake.intervalDays) { mistake.intervalDays = 1 }
             case .wrong:
                 mistake.consecutiveCorrect = 0
                 mistake.wrongCount += 1
-                mistake.intervalDays = 1
-                mistake.masteryRaw = MasteryStatus.reviewing.rawValue
             }
-
-            mistake.nextReviewDate = calendar.date(byAdding: .day, value: mistake.intervalDays, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(Double(mistake.intervalDays) * 86_400)
             try mistake.update(db)
             return mistake
+        }
+    }
+
+    /// 知识卡自评，同样走 FSRS-6 调度并记复习日志。
+    func applyCardReview(cardId: String, result: ReviewResult) throws -> KnowledgeCard {
+        try write { db in
+            guard var card = try KnowledgeCard.fetchOne(db, key: cardId) else {
+                throw NSError(domain: "AppDatabase", code: 4, userInfo: [NSLocalizedDescriptionKey: "知识卡不存在，可能已被删除"])
+            }
+            let now = Date()
+            let calendar = Calendar.current
+            card.estimateFSRSIfNeeded()
+
+            if let scheduled = FSRSScheduler.apply(result: result, to: card.fsrsState, now: now) {
+                card.fsrsState = scheduled
+            } else {
+                card.intervalDays = 1
+                card.nextReviewDate = calendar.date(byAdding: .day, value: 1,
+                                                    to: calendar.startOfDay(for: now)) ?? now
+            }
+            card.masteryRaw = FSRSScheduler.mastery(stability: card.fsrsStability,
+                                                    result: result).rawValue
+            card.consecutiveCorrect = result == .independent ? card.consecutiveCorrect + 1 : 0
+            card.lastReviewDate = now
+            card.updatedAt = now
+            try card.update(db)
+
+            var log = KnowledgeCardReviewLog()
+            log.cardId = cardId
+            log.reviewedAt = now
+            log.resultRaw = result.rawValue
+            log.note = String(format: "FSRS %@ S=%.2f D=%.2f due=%dd",
+                              FSRSScheduler.rating(for: result).stringValue,
+                              card.fsrsStability, card.fsrsDifficulty, card.intervalDays)
+            try log.insert(db)
+            return card
         }
     }
 
@@ -337,15 +361,15 @@ extension AppDatabase {
 
     // MARK: - 每日复习（第5步）
 
-    /// 全部到期未掌握错题，按到期日、科目排序
+    /// 全部到期错题（含已掌握的长间隔巩固），按到期日、科目排序
     func dueMistakes() -> [Mistake] {
         guard let dbWriter else { return [] }
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return (try? dbWriter.read { db in
-            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ? ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
-                                 arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes WHERE nextReviewDate < ? ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
+                                 arguments: [tomorrowStart])
         }) ?? []
     }
 
@@ -356,8 +380,8 @@ extension AppDatabase {
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return (try? dbWriter.read { db -> [String: Int] in
-            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ? GROUP BY subjectRaw",
-                                        arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM mistakes WHERE nextReviewDate < ? GROUP BY subjectRaw",
+                                        arguments: [tomorrowStart])
             var result: [String: Int] = [:]
             for row in rows {
                 if let subject = row["subjectRaw"] as String? {
@@ -368,15 +392,15 @@ extension AppDatabase {
         }) ?? [:]
     }
 
-    /// 下一次复习日期（明天及以后最近的未掌握错题到期日），无则 nil
+    /// 下一次复习日期（明天及以后最近的错题到期日），无则 nil
     func nextUpcomingReviewDate() -> Date? {
         guard let dbWriter else { return nil }
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return try? dbWriter.read { db in
-            try Date.fetchOne(db, sql: "SELECT MIN(nextReviewDate) FROM mistakes WHERE nextReviewDate >= ? AND masteryRaw <> ?",
-                              arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+            try Date.fetchOne(db, sql: "SELECT MIN(nextReviewDate) FROM mistakes WHERE nextReviewDate >= ?",
+                              arguments: [tomorrowStart])
         } ?? nil
     }
 
@@ -388,8 +412,8 @@ extension AppDatabase {
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         let dayAfterStart = calendar.date(byAdding: .day, value: 2, to: todayStart) ?? todayStart.addingTimeInterval(172_800)
         return (try? dbWriter.read { db in
-            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ? AND masteryRaw <> ?",
-                              arguments: [tomorrowStart, dayAfterStart, MasteryStatus.mastered.rawValue])) ?? 0
+            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ?",
+                              arguments: [tomorrowStart, dayAfterStart])) ?? 0
         }) ?? 0
     }
 

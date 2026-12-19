@@ -174,6 +174,15 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
     var intervalDays: Int = 1
     var nextReviewDate: Date = Date()
     var lastReviewDate: Date?
+    // FSRS-6 记忆状态（v8 迁移新增；0 = 新卡，首次自评时初始化）
+    var fsrsStability: Double = 0
+    var fsrsDifficulty: Double = 0
+    var fsrsCardState: Int = 0
+    var fsrsReps: Int = 0
+    var fsrsLapses: Int = 0
+    var fsrsScheduledDays: Double = 0
+    var fsrsElapsedDays: Double = 0
+    var fsrsLearningSteps: Int = 0
     var totalTimeSeconds: Int = 0
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
@@ -203,6 +212,14 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         intervalDays: Int = 1,
         nextReviewDate: Date = Date(),
         lastReviewDate: Date? = nil,
+        fsrsStability: Double = 0,
+        fsrsDifficulty: Double = 0,
+        fsrsCardState: Int = 0,
+        fsrsReps: Int = 0,
+        fsrsLapses: Int = 0,
+        fsrsScheduledDays: Double = 0,
+        fsrsElapsedDays: Double = 0,
+        fsrsLearningSteps: Int = 0,
         totalTimeSeconds: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -231,6 +248,14 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         self.intervalDays = intervalDays
         self.nextReviewDate = nextReviewDate
         self.lastReviewDate = lastReviewDate
+        self.fsrsStability = fsrsStability
+        self.fsrsDifficulty = fsrsDifficulty
+        self.fsrsCardState = fsrsCardState
+        self.fsrsReps = fsrsReps
+        self.fsrsLapses = fsrsLapses
+        self.fsrsScheduledDays = fsrsScheduledDays
+        self.fsrsElapsedDays = fsrsElapsedDays
+        self.fsrsLearningSteps = fsrsLearningSteps
         self.totalTimeSeconds = totalTimeSeconds
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -263,6 +288,15 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         intervalDays = try c.decodeIfPresent(Int.self, forKey: .intervalDays) ?? 1
         nextReviewDate = try c.decodeIfPresent(Date.self, forKey: .nextReviewDate) ?? Date()
         lastReviewDate = try c.decodeIfPresent(Date.self, forKey: .lastReviewDate)
+        // 旧备份无 FSRS 字段：默认 0，导入时按旧间隔估算补齐
+        fsrsStability = try c.decodeIfPresent(Double.self, forKey: .fsrsStability) ?? 0
+        fsrsDifficulty = try c.decodeIfPresent(Double.self, forKey: .fsrsDifficulty) ?? 0
+        fsrsCardState = try c.decodeIfPresent(Int.self, forKey: .fsrsCardState) ?? 0
+        fsrsReps = try c.decodeIfPresent(Int.self, forKey: .fsrsReps) ?? 0
+        fsrsLapses = try c.decodeIfPresent(Int.self, forKey: .fsrsLapses) ?? 0
+        fsrsScheduledDays = try c.decodeIfPresent(Double.self, forKey: .fsrsScheduledDays) ?? 0
+        fsrsElapsedDays = try c.decodeIfPresent(Double.self, forKey: .fsrsElapsedDays) ?? 0
+        fsrsLearningSteps = try c.decodeIfPresent(Int.self, forKey: .fsrsLearningSteps) ?? 0
         totalTimeSeconds = try c.decodeIfPresent(Int.self, forKey: .totalTimeSeconds) ?? 0
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
@@ -273,6 +307,8 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         case errorReasonRaw, knowledgePointsJSON, masteryRaw, reflection, explanationText, tagsJSON
         case imagePath, cleanImagePath, sourceMaterialId, sourcePageId, consecutiveCorrect, wrongCount
         case reviewCount, intervalDays, nextReviewDate, lastReviewDate, totalTimeSeconds, createdAt, updatedAt
+        case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
+        case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
     }
 
     var tags: [String] {
@@ -349,6 +385,15 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
     var nextReviewDate: Date = Date()
     var lastReviewDate: Date?
     var consecutiveCorrect: Int = 0
+    // FSRS-6 记忆状态（v8 迁移新增；0 = 新卡，首次自评时初始化）
+    var fsrsStability: Double = 0
+    var fsrsDifficulty: Double = 0
+    var fsrsCardState: Int = 0
+    var fsrsReps: Int = 0
+    var fsrsLapses: Int = 0
+    var fsrsScheduledDays: Double = 0
+    var fsrsElapsedDays: Double = 0
+    var fsrsLearningSteps: Int = 0
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 
@@ -367,6 +412,14 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         nextReviewDate: Date = Date(),
         lastReviewDate: Date? = nil,
         consecutiveCorrect: Int = 0,
+        fsrsStability: Double = 0,
+        fsrsDifficulty: Double = 0,
+        fsrsCardState: Int = 0,
+        fsrsReps: Int = 0,
+        fsrsLapses: Int = 0,
+        fsrsScheduledDays: Double = 0,
+        fsrsElapsedDays: Double = 0,
+        fsrsLearningSteps: Int = 0,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -384,6 +437,14 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         self.nextReviewDate = nextReviewDate
         self.lastReviewDate = lastReviewDate
         self.consecutiveCorrect = consecutiveCorrect
+        self.fsrsStability = fsrsStability
+        self.fsrsDifficulty = fsrsDifficulty
+        self.fsrsCardState = fsrsCardState
+        self.fsrsReps = fsrsReps
+        self.fsrsLapses = fsrsLapses
+        self.fsrsScheduledDays = fsrsScheduledDays
+        self.fsrsElapsedDays = fsrsElapsedDays
+        self.fsrsLearningSteps = fsrsLearningSteps
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -405,6 +466,15 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         nextReviewDate = try c.decodeIfPresent(Date.self, forKey: .nextReviewDate) ?? Date()
         lastReviewDate = try c.decodeIfPresent(Date.self, forKey: .lastReviewDate)
         consecutiveCorrect = try c.decodeIfPresent(Int.self, forKey: .consecutiveCorrect) ?? 0
+        // 旧备份无 FSRS 字段：默认 0，导入时按旧间隔估算补齐
+        fsrsStability = try c.decodeIfPresent(Double.self, forKey: .fsrsStability) ?? 0
+        fsrsDifficulty = try c.decodeIfPresent(Double.self, forKey: .fsrsDifficulty) ?? 0
+        fsrsCardState = try c.decodeIfPresent(Int.self, forKey: .fsrsCardState) ?? 0
+        fsrsReps = try c.decodeIfPresent(Int.self, forKey: .fsrsReps) ?? 0
+        fsrsLapses = try c.decodeIfPresent(Int.self, forKey: .fsrsLapses) ?? 0
+        fsrsScheduledDays = try c.decodeIfPresent(Double.self, forKey: .fsrsScheduledDays) ?? 0
+        fsrsElapsedDays = try c.decodeIfPresent(Double.self, forKey: .fsrsElapsedDays) ?? 0
+        fsrsLearningSteps = try c.decodeIfPresent(Int.self, forKey: .fsrsLearningSteps) ?? 0
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
@@ -413,6 +483,8 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         case id, subjectRaw, title, front, back, knowledgePointsJSON
         case sourceMaterialId, sourcePageId, sourceMistakeId, masteryRaw
         case intervalDays, nextReviewDate, lastReviewDate, consecutiveCorrect, createdAt, updatedAt
+        case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
+        case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
     }
 
     var subject: Subject {
@@ -428,6 +500,40 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
     var knowledgePoints: [String] {
         get { decodeKnowledgePoints(knowledgePointsJSON) }
         set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+
+/// 知识卡复习日志（v8 新增）：从第一天记录，为将来离线优化 FSRS 参数攒数据。
+struct KnowledgeCardReviewLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "knowledge_card_review_logs"
+
+    var id: String = UUID().uuidString
+    var cardId: String = ""
+    var reviewedAt: Date = Date()
+    var resultRaw: String = ReviewResult.wrong.rawValue
+    var note: String = ""
+
+    init(id: String = UUID().uuidString, cardId: String = "", reviewedAt: Date = Date(),
+         resultRaw: String = ReviewResult.wrong.rawValue, note: String = "") {
+        self.id = id
+        self.cardId = cardId
+        self.reviewedAt = reviewedAt
+        self.resultRaw = resultRaw
+        self.note = note
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        cardId = try c.decodeIfPresent(String.self, forKey: .cardId) ?? ""
+        reviewedAt = try c.decodeIfPresent(Date.self, forKey: .reviewedAt) ?? Date()
+        resultRaw = try c.decodeIfPresent(String.self, forKey: .resultRaw) ?? ReviewResult.wrong.rawValue
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, cardId, reviewedAt, resultRaw, note
     }
 }
 

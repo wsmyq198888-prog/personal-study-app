@@ -41,6 +41,7 @@ struct BackupV2: Codable {
     var goalTasks: [GoalTask] = []
     var examChecklistItems: [ExamChecklistItem] = []
     var courseRecommendations: [CourseRecommendation] = []
+    var knowledgeCardReviewLogs: [KnowledgeCardReviewLog] = []
     var images: [String: String]
 
     // 兼容旧备份（无第三阶段新表字段）
@@ -63,6 +64,8 @@ struct BackupV2: Codable {
         goalTasks = try c.decodeIfPresent([GoalTask].self, forKey: .goalTasks) ?? []
         examChecklistItems = try c.decodeIfPresent([ExamChecklistItem].self, forKey: .examChecklistItems) ?? []
         courseRecommendations = try c.decodeIfPresent([CourseRecommendation].self, forKey: .courseRecommendations) ?? []
+        // 旧备份无知识卡复习日志字段，默认空
+        knowledgeCardReviewLogs = try c.decodeIfPresent([KnowledgeCardReviewLog].self, forKey: .knowledgeCardReviewLogs) ?? []
         images = try c.decodeIfPresent([String: String].self, forKey: .images) ?? [:]
     }
 
@@ -73,6 +76,7 @@ struct BackupV2: Codable {
          studyGoals: [StudyGoal] = [], goalTasks: [GoalTask] = [],
          examChecklistItems: [ExamChecklistItem] = [],
          courseRecommendations: [CourseRecommendation] = [],
+         knowledgeCardReviewLogs: [KnowledgeCardReviewLog] = [],
          images: [String: String]) {
         self.exportedAt = exportedAt
         self.materials = materials
@@ -89,13 +93,14 @@ struct BackupV2: Codable {
         self.goalTasks = goalTasks
         self.examChecklistItems = examChecklistItems
         self.courseRecommendations = courseRecommendations
+        self.knowledgeCardReviewLogs = knowledgeCardReviewLogs
         self.images = images
     }
 
     enum CodingKeys: String, CodingKey {
         case format, version, exportedAt, materials, materialPages, mistakes, reviewLogs
         case knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns
-        case studyGoals, goalTasks, examChecklistItems, courseRecommendations, images
+        case studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs, images
     }
 }
 
@@ -125,7 +130,7 @@ enum BackupService {
     }
 
     static func exportData(database: AppDatabase) throws -> Data {
-        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations) = try database.write { db in
+        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs) = try database.write { db in
             let materials = try Material.fetchAll(db)
             let materialPages = try MaterialPage.fetchAll(db)
             let mistakes = try Mistake.fetchAll(db)
@@ -140,7 +145,8 @@ enum BackupService {
             let goalTasks = try GoalTask.fetchAll(db)
             let examChecklistItems = try ExamChecklistItem.fetchAll(db)
             let courseRecommendations = try CourseRecommendation.fetchAll(db)
-            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations)
+            let knowledgeCardReviewLogs = try KnowledgeCardReviewLog.fetchAll(db)
+            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs)
         }
 
         var imageNames = Set<String>()
@@ -175,6 +181,7 @@ enum BackupService {
             goalTasks: goalTasks,
             examChecklistItems: examChecklistItems,
             courseRecommendations: courseRecommendations,
+            knowledgeCardReviewLogs: knowledgeCardReviewLogs,
             images: images
         )
 
@@ -238,6 +245,7 @@ enum BackupService {
                 goalTasks: backup.goalTasks,
                 examChecklistItems: backup.examChecklistItems,
                 courseRecommendations: backup.courseRecommendations,
+                knowledgeCardReviewLogs: backup.knowledgeCardReviewLogs,
                 images: backup.images,
                 database: database
             )
@@ -400,6 +408,7 @@ enum BackupService {
                 goalTasks: [],
                 examChecklistItems: [],
                 courseRecommendations: [],
+                knowledgeCardReviewLogs: [],
                 images: legacy.images,
                 database: database
             )
@@ -421,6 +430,7 @@ enum BackupService {
         goalTasks: [GoalTask],
         examChecklistItems: [ExamChecklistItem],
         courseRecommendations: [CourseRecommendation],
+        knowledgeCardReviewLogs: [KnowledgeCardReviewLog],
         images: [String: String],
         database: AppDatabase
     ) throws {
@@ -449,6 +459,7 @@ enum BackupService {
         try ensureUniqueIDs(goalTasks, \.id)
         try ensureUniqueIDs(examChecklistItems, \.id)
         try ensureUniqueIDs(courseRecommendations, \.id)
+        try ensureUniqueIDs(knowledgeCardReviewLogs, \.id)
 
         var imageData: [String: Data] = [:]
         for (name, base64) in images {
@@ -483,6 +494,12 @@ enum BackupService {
         for i in mistakes.indices {
             mistakes[i].imagePath = remapped(mistakes[i].imagePath)
             mistakes[i].cleanImagePath = remapped(mistakes[i].cleanImagePath)
+            // 旧备份无 FSRS 状态：按旧间隔/复习次数估算，到期日不变
+            mistakes[i].estimateFSRSIfNeeded()
+        }
+        var knowledgeCards = knowledgeCards
+        for i in knowledgeCards.indices {
+            knowledgeCards[i].estimateFSRSIfNeeded()
         }
 
         do {
@@ -492,6 +509,7 @@ enum BackupService {
             try CourseRecommendation.deleteAll(db)
             try StudyGoal.deleteAll(db)
             try ReviewLog.deleteAll(db)
+            try KnowledgeCardReviewLog.deleteAll(db)
             try AIUsageLog.deleteAll(db)
             try AICacheEntry.deleteAll(db)
             try KnowledgeCard.deleteAll(db)
@@ -516,6 +534,9 @@ enum BackupService {
             }
             for card in knowledgeCards {
                 try card.insert(db)
+            }
+            for log in knowledgeCardReviewLogs where knowledgeCards.contains(where: { $0.id == log.cardId }) {
+                try log.insert(db)
             }
             for cache in aiCacheEntries {
                 try cache.insert(db)

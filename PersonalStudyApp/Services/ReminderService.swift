@@ -7,6 +7,7 @@ enum ReviewSettingsKeys {
     static let reminderEnabled = "review.reminderEnabled"
     static let reminderHour = "review.reminderHour"
     static let reminderMinute = "review.reminderMinute"
+    static let fsrsRetention = "review.fsrsRetention"
 }
 
 enum ReminderService {

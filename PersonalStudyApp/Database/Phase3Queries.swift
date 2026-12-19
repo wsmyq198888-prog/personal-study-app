@@ -60,6 +60,10 @@ extension AppDatabase {
         row[column] as String?
     }
 
+    private static func double(_ row: Row, _ column: String) -> Double {
+        row[column] ?? 0
+    }
+
     private static func int(_ row: Row, _ column: String) -> Int {
         row[column] as Int? ?? 0
     }
@@ -196,6 +200,14 @@ extension AppDatabase {
             intervalDays: int(row, "intervalDays"),
             nextReviewDate: date(row, "nextReviewDate"),
             lastReviewDate: optionalDate(row, "lastReviewDate"),
+            fsrsStability: double(row, "fsrsStability"),
+            fsrsDifficulty: double(row, "fsrsDifficulty"),
+            fsrsCardState: int(row, "fsrsCardState"),
+            fsrsReps: int(row, "fsrsReps"),
+            fsrsLapses: int(row, "fsrsLapses"),
+            fsrsScheduledDays: double(row, "fsrsScheduledDays"),
+            fsrsElapsedDays: double(row, "fsrsElapsedDays"),
+            fsrsLearningSteps: int(row, "fsrsLearningSteps"),
             totalTimeSeconds: int(row, "totalTimeSeconds"),
             createdAt: date(row, "createdAt"),
             updatedAt: date(row, "updatedAt")
@@ -218,6 +230,14 @@ extension AppDatabase {
             nextReviewDate: date(row, "nextReviewDate"),
             lastReviewDate: optionalDate(row, "lastReviewDate"),
             consecutiveCorrect: int(row, "consecutiveCorrect"),
+            fsrsStability: double(row, "fsrsStability"),
+            fsrsDifficulty: double(row, "fsrsDifficulty"),
+            fsrsCardState: int(row, "fsrsCardState"),
+            fsrsReps: int(row, "fsrsReps"),
+            fsrsLapses: int(row, "fsrsLapses"),
+            fsrsScheduledDays: double(row, "fsrsScheduledDays"),
+            fsrsElapsedDays: double(row, "fsrsElapsedDays"),
+            fsrsLearningSteps: int(row, "fsrsLearningSteps"),
             createdAt: date(row, "createdAt"),
             updatedAt: date(row, "updatedAt")
         )

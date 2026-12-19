@@ -23,6 +23,7 @@ struct SettingsView: View {
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
     @AppStorage(ReviewSettingsKeys.reminderHour) private var reminderHour = 20
     @AppStorage(ReviewSettingsKeys.reminderMinute) private var reminderMinute = 0
+    @AppStorage(ReviewSettingsKeys.fsrsRetention) private var fsrsRetention = 0.90
 
     @State private var showingNotificationDenied = false
 
@@ -391,6 +392,17 @@ struct SettingsView: View {
                                 .monospacedDigit()
                         }
                     }
+
+                    Picker("复习强度（目标保持率）", selection: $fsrsRetention) {
+                        Text("85% 减负").tag(0.85)
+                        Text("90% 平衡").tag(0.90)
+                        Text("95% 考前加密").tag(0.95)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text("智能复习（FSRS）按每道题的难度排期：难题排得密、易题间隔拉长。保持率越高记得越牢、复习越频繁；考前可调 95% 加密，平时 85% 减负。只影响之后的新排期，已排好的不变。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
                     Toggle("每日复习提醒", isOn: $reminderEnabled)
                         .onChange(of: reminderEnabled) { _, enabled in
