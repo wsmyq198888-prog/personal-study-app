@@ -167,6 +167,32 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("可选增强（阶段4）") {
+                    NavigationLink {
+                        ThirdPartySettingsView()
+                    } label: {
+                        Label("可选第三方服务（云TTS/向量，默认关）", systemImage: "cloud")
+                    }
+                    NavigationLink {
+                        BlindTestView()
+                    } label: {
+                        Label("盲测工具（真实错题30→120道）", systemImage: "checklist.checked")
+                    }
+                    NavigationLink {
+                        NotificationGuideView()
+                    } label: {
+                        Label("通知验证引导（三场景自测）", systemImage: "bell.badge")
+                    }
+                    NavigationLink {
+                        BackgroundExplainView()
+                    } label: {
+                        Label("后台与补算说明", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Text("第三方接口默认关闭、全程离线，不填不影响任何功能；盲测数据只存本机可删；通知做不到的在引导页明说。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("AI 接口") {
                     NavigationLink {
                         AISettingsView()

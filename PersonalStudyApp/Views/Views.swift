@@ -154,6 +154,26 @@ struct TodayView: View {
                             .buttonStyle(.plain)
                         }
                         NavigationLink {
+                            BlindTestView()
+                        } label: {
+                            GlassCard(radius: 18, padding: 14, level: .regular) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "checklist.checked")
+                                        .foregroundStyle(AppTheme.accent(colorScheme))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("盲测工具").font(.headline).foregroundStyle(.primary)
+                                        Text("真实错题先测30道：识别/分类/错因/解析四项记对错")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        NavigationLink {
                             AgentBankView()
                         } label: {
                             GlassCard(radius: 18, padding: 14, level: .regular) {
