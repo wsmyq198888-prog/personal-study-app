@@ -583,7 +583,11 @@ struct ExamPlan: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
     var examDate: Date = Date()
     var subjectRaw: String = Subject.chinese.rawValue
     var note: String = ""
+    var scopeChaptersJSON: String = "[]"
+    var dailyCount: Int = 15
+    var sprintMode: Bool = false
     var createdAt: Date = Date()
+    var updatedAt: Date = Date()
 
     init(
         id: String = UUID().uuidString,
@@ -591,19 +595,51 @@ struct ExamPlan: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
         examDate: Date = Date(),
         subjectRaw: String = Subject.chinese.rawValue,
         note: String = "",
-        createdAt: Date = Date()
+        scopeChaptersJSON: String = "[]",
+        dailyCount: Int = 15,
+        sprintMode: Bool = false,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
     ) {
         self.id = id
         self.title = title
         self.examDate = examDate
         self.subjectRaw = subjectRaw
         self.note = note
+        self.scopeChaptersJSON = scopeChaptersJSON
+        self.dailyCount = dailyCount
+        self.sprintMode = sprintMode
         self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    // 兼容旧备份（无 scopeChaptersJSON/dailyCount/sprintMode/updatedAt）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        examDate = try c.decodeIfPresent(Date.self, forKey: .examDate) ?? Date()
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.chinese.rawValue
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+        scopeChaptersJSON = try c.decodeIfPresent(String.self, forKey: .scopeChaptersJSON) ?? "[]"
+        dailyCount = try c.decodeIfPresent(Int.self, forKey: .dailyCount) ?? 15
+        sprintMode = try c.decodeIfPresent(Bool.self, forKey: .sprintMode) ?? false
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, examDate, subjectRaw, note, scopeChaptersJSON, dailyCount, sprintMode, createdAt, updatedAt
     }
 
     var subject: Subject {
         get { Subject(rawValue: subjectRaw) ?? .chinese }
         set { subjectRaw = newValue.rawValue }
+    }
+
+    var scopeChapters: [String] {
+        get { decodeKnowledgePoints(scopeChaptersJSON) }
+        set { scopeChaptersJSON = encodeKnowledgePoints(newValue) }
     }
 }
 
@@ -625,5 +661,213 @@ struct CheckIn: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         self.date = date
         self.minutes = minutes
         self.note = note
+    }
+}
+
+// MARK: - 第三阶段（上）：学习目标 / 考前清单 / 网课推荐
+
+enum GoalStatus: String, CaseIterable, Codable {
+    case active = "进行中"
+    case paused = "已暂停"
+    case completed = "已完成"
+}
+
+struct StudyGoal: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "study_goals"
+
+    var id: String = UUID().uuidString
+    var title: String = ""
+    var subjectRaw: String = Subject.math.rawValue
+    var chapter: String = ""
+    var knowledgePointsJSON: String = "[]"
+    var targetDate: Date = Date().addingTimeInterval(14 * 86_400)
+    var dailyCount: Int = 10
+    var statusRaw: String = GoalStatus.active.rawValue
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+
+    init(id: String = UUID().uuidString, title: String = "",
+         subjectRaw: String = Subject.math.rawValue, chapter: String = "",
+         knowledgePointsJSON: String = "[]",
+         targetDate: Date = Date().addingTimeInterval(14 * 86_400),
+         dailyCount: Int = 10, statusRaw: String = GoalStatus.active.rawValue,
+         createdAt: Date = Date(), updatedAt: Date = Date()) {
+        self.id = id; self.title = title; self.subjectRaw = subjectRaw
+        self.chapter = chapter; self.knowledgePointsJSON = knowledgePointsJSON
+        self.targetDate = targetDate; self.dailyCount = dailyCount
+        self.statusRaw = statusRaw; self.createdAt = createdAt; self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.math.rawValue
+        chapter = try c.decodeIfPresent(String.self, forKey: .chapter) ?? ""
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        targetDate = try c.decodeIfPresent(Date.self, forKey: .targetDate) ?? Date().addingTimeInterval(14 * 86_400)
+        dailyCount = try c.decodeIfPresent(Int.self, forKey: .dailyCount) ?? 10
+        statusRaw = try c.decodeIfPresent(String.self, forKey: .statusRaw) ?? GoalStatus.active.rawValue
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, subjectRaw, chapter, knowledgePointsJSON, targetDate, dailyCount, statusRaw, createdAt, updatedAt
+    }
+
+    var subject: Subject {
+        get { Subject(rawValue: subjectRaw) ?? .math }
+        set { subjectRaw = newValue.rawValue }
+    }
+    var status: GoalStatus {
+        get { GoalStatus(rawValue: statusRaw) ?? .active }
+        set { statusRaw = newValue.rawValue }
+    }
+    var knowledgePoints: [String] {
+        get { decodeKnowledgePoints(knowledgePointsJSON) }
+        set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+/// 每日学习会话里的一项任务。kind: 复习错题/专项重做/知识卡/举一反三
+struct GoalTask: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "goal_tasks"
+
+    var id: String = UUID().uuidString
+    var goalId: String = ""
+    var date: Date = Date()
+    var kind: String = "复习错题"
+    var refId: String = ""
+    var title: String = ""
+    var subtitle: String = ""
+    var done: Bool = false
+    var sortOrder: Int = 0
+    var completedAt: Date?
+    var createdAt: Date = Date()
+
+    init(id: String = UUID().uuidString, goalId: String = "", date: Date = Date(),
+         kind: String = "复习错题", refId: String = "", title: String = "",
+         subtitle: String = "", done: Bool = false, sortOrder: Int = 0,
+         completedAt: Date? = nil, createdAt: Date = Date()) {
+        self.id = id; self.goalId = goalId; self.date = date; self.kind = kind
+        self.refId = refId; self.title = title; self.subtitle = subtitle
+        self.done = done; self.sortOrder = sortOrder
+        self.completedAt = completedAt; self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        goalId = try c.decodeIfPresent(String.self, forKey: .goalId) ?? ""
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "复习错题"
+        refId = try c.decodeIfPresent(String.self, forKey: .refId) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, goalId, date, kind, refId, title, subtitle, done, sortOrder, completedAt, createdAt
+    }
+}
+
+/// 考前清单一项。kind: 错题/知识点/知识卡/资料
+struct ExamChecklistItem: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "exam_checklist_items"
+
+    var id: String = UUID().uuidString
+    var examId: String = ""
+    var date: Date = Date()
+    var kind: String = "错题"
+    var refId: String = ""
+    var title: String = ""
+    var subtitle: String = ""
+    var done: Bool = false
+    var sortOrder: Int = 0
+    var completedAt: Date?
+    var createdAt: Date = Date()
+
+    init(id: String = UUID().uuidString, examId: String = "", date: Date = Date(),
+         kind: String = "错题", refId: String = "", title: String = "",
+         subtitle: String = "", done: Bool = false, sortOrder: Int = 0,
+         completedAt: Date? = nil, createdAt: Date = Date()) {
+        self.id = id; self.examId = examId; self.date = date; self.kind = kind
+        self.refId = refId; self.title = title; self.subtitle = subtitle
+        self.done = done; self.sortOrder = sortOrder
+        self.completedAt = completedAt; self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        examId = try c.decodeIfPresent(String.self, forKey: .examId) ?? ""
+        date = try c.decodeIfPresent(Date.self, forKey: .date) ?? Date()
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "错题"
+        refId = try c.decodeIfPresent(String.self, forKey: .refId) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        completedAt = try c.decodeIfPresent(Date.self, forKey: .completedAt)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, examId, date, kind, refId, title, subtitle, done, sortOrder, completedAt, createdAt
+    }
+}
+
+/// AI 网课主题推荐（只存主题/关键词/顺序，不存编造链接）
+struct CourseRecommendation: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "course_recommendations"
+
+    var id: String = UUID().uuidString
+    var subjectRaw: String = Subject.math.rawValue
+    var knowledgePoint: String = ""
+    var topic: String = ""
+    var keywordsJSON: String = "[]"
+    var reason: String = ""
+    var orderIndex: Int = 0
+    var done: Bool = false
+    var createdAt: Date = Date()
+
+    init(id: String = UUID().uuidString, subjectRaw: String = Subject.math.rawValue,
+         knowledgePoint: String = "", topic: String = "", keywordsJSON: String = "[]",
+         reason: String = "", orderIndex: Int = 0, done: Bool = false,
+         createdAt: Date = Date()) {
+        self.id = id; self.subjectRaw = subjectRaw; self.knowledgePoint = knowledgePoint
+        self.topic = topic; self.keywordsJSON = keywordsJSON; self.reason = reason
+        self.orderIndex = orderIndex; self.done = done; self.createdAt = createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.math.rawValue
+        knowledgePoint = try c.decodeIfPresent(String.self, forKey: .knowledgePoint) ?? ""
+        topic = try c.decodeIfPresent(String.self, forKey: .topic) ?? ""
+        keywordsJSON = try c.decodeIfPresent(String.self, forKey: .keywordsJSON) ?? "[]"
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        orderIndex = try c.decodeIfPresent(Int.self, forKey: .orderIndex) ?? 0
+        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, subjectRaw, knowledgePoint, topic, keywordsJSON, reason, orderIndex, done, createdAt
+    }
+
+    var subject: Subject {
+        get { Subject(rawValue: subjectRaw) ?? .math }
+        set { subjectRaw = newValue.rawValue }
+    }
+    var keywords: [String] {
+        get { decodeKnowledgePoints(keywordsJSON) }
+        set { keywordsJSON = encodeKnowledgePoints(newValue) }
     }
 }

@@ -37,7 +37,66 @@ struct BackupV2: Codable {
     var courseLinks: [CourseLink]
     var examPlans: [ExamPlan]
     var checkIns: [CheckIn]
+    var studyGoals: [StudyGoal] = []
+    var goalTasks: [GoalTask] = []
+    var examChecklistItems: [ExamChecklistItem] = []
+    var courseRecommendations: [CourseRecommendation] = []
     var images: [String: String]
+
+    // 兼容旧备份（无第三阶段新表字段）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        format = try c.decodeIfPresent(String.self, forKey: .format) ?? "personal-study-backup"
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+        exportedAt = try c.decodeIfPresent(Date.self, forKey: .exportedAt) ?? Date()
+        materials = try c.decodeIfPresent([Material].self, forKey: .materials) ?? []
+        materialPages = try c.decodeIfPresent([MaterialPage].self, forKey: .materialPages) ?? []
+        mistakes = try c.decodeIfPresent([Mistake].self, forKey: .mistakes) ?? []
+        reviewLogs = try c.decodeIfPresent([ReviewLog].self, forKey: .reviewLogs) ?? []
+        knowledgeCards = try c.decodeIfPresent([KnowledgeCard].self, forKey: .knowledgeCards) ?? []
+        aiCacheEntries = try c.decodeIfPresent([AICacheEntry].self, forKey: .aiCacheEntries) ?? []
+        aiUsageLogs = try c.decodeIfPresent([AIUsageLog].self, forKey: .aiUsageLogs) ?? []
+        courseLinks = try c.decodeIfPresent([CourseLink].self, forKey: .courseLinks) ?? []
+        examPlans = try c.decodeIfPresent([ExamPlan].self, forKey: .examPlans) ?? []
+        checkIns = try c.decodeIfPresent([CheckIn].self, forKey: .checkIns) ?? []
+        studyGoals = try c.decodeIfPresent([StudyGoal].self, forKey: .studyGoals) ?? []
+        goalTasks = try c.decodeIfPresent([GoalTask].self, forKey: .goalTasks) ?? []
+        examChecklistItems = try c.decodeIfPresent([ExamChecklistItem].self, forKey: .examChecklistItems) ?? []
+        courseRecommendations = try c.decodeIfPresent([CourseRecommendation].self, forKey: .courseRecommendations) ?? []
+        images = try c.decodeIfPresent([String: String].self, forKey: .images) ?? [:]
+    }
+
+    init(exportedAt: Date, materials: [Material], materialPages: [MaterialPage],
+         mistakes: [Mistake], reviewLogs: [ReviewLog], knowledgeCards: [KnowledgeCard],
+         aiCacheEntries: [AICacheEntry], aiUsageLogs: [AIUsageLog],
+         courseLinks: [CourseLink], examPlans: [ExamPlan], checkIns: [CheckIn],
+         studyGoals: [StudyGoal] = [], goalTasks: [GoalTask] = [],
+         examChecklistItems: [ExamChecklistItem] = [],
+         courseRecommendations: [CourseRecommendation] = [],
+         images: [String: String]) {
+        self.exportedAt = exportedAt
+        self.materials = materials
+        self.materialPages = materialPages
+        self.mistakes = mistakes
+        self.reviewLogs = reviewLogs
+        self.knowledgeCards = knowledgeCards
+        self.aiCacheEntries = aiCacheEntries
+        self.aiUsageLogs = aiUsageLogs
+        self.courseLinks = courseLinks
+        self.examPlans = examPlans
+        self.checkIns = checkIns
+        self.studyGoals = studyGoals
+        self.goalTasks = goalTasks
+        self.examChecklistItems = examChecklistItems
+        self.courseRecommendations = courseRecommendations
+        self.images = images
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case format, version, exportedAt, materials, materialPages, mistakes, reviewLogs
+        case knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns
+        case studyGoals, goalTasks, examChecklistItems, courseRecommendations, images
+    }
 }
 
 enum BackupError: LocalizedError {
@@ -66,7 +125,7 @@ enum BackupService {
     }
 
     static func exportData(database: AppDatabase) throws -> Data {
-        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns) = try database.write { db in
+        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations) = try database.write { db in
             let materials = try Material.fetchAll(db)
             let materialPages = try MaterialPage.fetchAll(db)
             let mistakes = try Mistake.fetchAll(db)
@@ -77,7 +136,11 @@ enum BackupService {
             let courseLinks = try CourseLink.fetchAll(db)
             let examPlans = try ExamPlan.fetchAll(db)
             let checkIns = try CheckIn.fetchAll(db)
-            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns)
+            let studyGoals = try StudyGoal.fetchAll(db)
+            let goalTasks = try GoalTask.fetchAll(db)
+            let examChecklistItems = try ExamChecklistItem.fetchAll(db)
+            let courseRecommendations = try CourseRecommendation.fetchAll(db)
+            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations)
         }
 
         var imageNames = Set<String>()
@@ -108,6 +171,10 @@ enum BackupService {
             courseLinks: courseLinks,
             examPlans: examPlans,
             checkIns: checkIns,
+            studyGoals: studyGoals,
+            goalTasks: goalTasks,
+            examChecklistItems: examChecklistItems,
+            courseRecommendations: courseRecommendations,
             images: images
         )
 
@@ -163,6 +230,10 @@ enum BackupService {
                 courseLinks: backup.courseLinks,
                 examPlans: backup.examPlans,
                 checkIns: backup.checkIns,
+                studyGoals: backup.studyGoals,
+                goalTasks: backup.goalTasks,
+                examChecklistItems: backup.examChecklistItems,
+                courseRecommendations: backup.courseRecommendations,
                 images: backup.images,
                 database: database
             )
@@ -321,6 +392,10 @@ enum BackupService {
                 courseLinks: courseLinks,
                 examPlans: examPlans,
                 checkIns: checkIns,
+                studyGoals: [],
+                goalTasks: [],
+                examChecklistItems: [],
+                courseRecommendations: [],
                 images: legacy.images,
                 database: database
             )
@@ -338,6 +413,10 @@ enum BackupService {
         courseLinks: [CourseLink],
         examPlans: [ExamPlan],
         checkIns: [CheckIn],
+        studyGoals: [StudyGoal],
+        goalTasks: [GoalTask],
+        examChecklistItems: [ExamChecklistItem],
+        courseRecommendations: [CourseRecommendation],
         images: [String: String],
         database: AppDatabase
     ) throws {
@@ -354,6 +433,10 @@ enum BackupService {
         }
 
         try database.write { db in
+            try GoalTask.deleteAll(db)
+            try ExamChecklistItem.deleteAll(db)
+            try CourseRecommendation.deleteAll(db)
+            try StudyGoal.deleteAll(db)
             try ReviewLog.deleteAll(db)
             try AIUsageLog.deleteAll(db)
             try AICacheEntry.deleteAll(db)
@@ -394,6 +477,18 @@ enum BackupService {
             }
             for checkIn in checkIns {
                 try checkIn.insert(db)
+            }
+            for goal in studyGoals {
+                try goal.insert(db)
+            }
+            for task in goalTasks where studyGoals.contains(where: { $0.id == task.goalId }) {
+                try task.insert(db)
+            }
+            for item in examChecklistItems where examPlans.contains(where: { $0.id == item.examId }) {
+                try item.insert(db)
+            }
+            for rec in courseRecommendations {
+                try rec.insert(db)
             }
         }
 

@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 5
+    static let schemaVersion = 6
 
     init() {
         do {
@@ -286,6 +286,68 @@ final class AppDatabase: ObservableObject {
             try db.alter(table: "knowledge_cards") { t in
                 t.add(column: "sourceMistakeId", .text)
             }
+        }
+
+        migrator.registerMigration("v6") { db in
+            // 第三阶段（上）：学习目标/每日会话/考前清单/网课推荐
+            try db.create(table: "study_goals") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text)
+                t.column("subjectRaw", .text)
+                t.column("chapter", .text)
+                t.column("knowledgePointsJSON", .text)
+                t.column("targetDate", .datetime)
+                t.column("dailyCount", .integer)
+                t.column("statusRaw", .text)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(table: "goal_tasks") { t in
+                t.column("id", .text).primaryKey()
+                t.column("goalId", .text).notNull().references("study_goals", onDelete: .cascade)
+                t.column("date", .datetime)
+                t.column("kind", .text)
+                t.column("refId", .text)
+                t.column("title", .text)
+                t.column("subtitle", .text)
+                t.column("done", .boolean).notNull().defaults(to: false)
+                t.column("sortOrder", .integer)
+                t.column("completedAt", .datetime)
+                t.column("createdAt", .datetime)
+            }
+            try db.alter(table: "exam_plans") { t in
+                t.add(column: "scopeChaptersJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "dailyCount", .integer).notNull().defaults(to: 15)
+                t.add(column: "sprintMode", .boolean).notNull().defaults(to: false)
+                t.add(column: "updatedAt", .datetime)
+            }
+            try db.execute(sql: "UPDATE exam_plans SET updatedAt = createdAt WHERE updatedAt IS NULL")
+            try db.create(table: "exam_checklist_items") { t in
+                t.column("id", .text).primaryKey()
+                t.column("examId", .text).notNull().references("exam_plans", onDelete: .cascade)
+                t.column("date", .datetime)
+                t.column("kind", .text)
+                t.column("refId", .text)
+                t.column("title", .text)
+                t.column("subtitle", .text)
+                t.column("done", .boolean).notNull().defaults(to: false)
+                t.column("sortOrder", .integer)
+                t.column("completedAt", .datetime)
+                t.column("createdAt", .datetime)
+            }
+            try db.create(table: "course_recommendations") { t in
+                t.column("id", .text).primaryKey()
+                t.column("subjectRaw", .text)
+                t.column("knowledgePoint", .text)
+                t.column("topic", .text)
+                t.column("keywordsJSON", .text)
+                t.column("reason", .text)
+                t.column("orderIndex", .integer)
+                t.column("done", .boolean).notNull().defaults(to: false)
+                t.column("createdAt", .datetime)
+            }
+            try db.create(index: "idx_goal_tasks_goal_date", on: "goal_tasks", columns: ["goalId", "date"])
+            try db.create(index: "idx_exam_items_exam_date", on: "exam_checklist_items", columns: ["examId", "date"])
         }
 
         try migrator.migrate(pool)

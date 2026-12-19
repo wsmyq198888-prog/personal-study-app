@@ -66,6 +66,8 @@ struct TodayView: View {
     @State private var hasSavedSession = false
     @State private var cardCount = 0
     @State private var weakPoints: [KnowledgePointStat] = []
+    @State private var goalSummaryText = "设定目标生成每日会话"
+    @State private var examSummaryText = "倒排考前复习清单"
 
     private var todayString: String {
         let formatter = DateFormatter()
@@ -202,6 +204,71 @@ struct TodayView: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        HStack(spacing: 10) {
+                            NavigationLink {
+                                GoalsView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: "flag.checkered")
+                                            .font(.title3)
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                        Text("学习目标")
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text(goalSummaryText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                ExamsView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: "calendar.badge.clock")
+                                            .font(.title3)
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                        Text("考前清单")
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text(examSummaryText)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                CourseCenterView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: "play.rectangle.on.rectangle")
+                                            .font(.title3)
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                        Text("网课")
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text("按薄弱点推荐主题")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
@@ -400,6 +467,17 @@ struct TodayView: View {
         streak = database.streakDays()
         nextReviewDate = database.nextUpcomingReviewDate()
         recentMistakes = database.recentMistakes(limit: 3)
+        if let summary = database.activeGoalSummary() {
+            goalSummaryText = "\(summary.goal.title) · 今日 \(summary.progress.todayDone)/\(summary.progress.todayTotal)"
+        } else {
+            goalSummaryText = "设定目标生成每日会话"
+        }
+        if let exam = database.upcomingExam() {
+            let days = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: Date()), to: Calendar.current.startOfDay(for: exam.examDate)).day ?? 0
+            examSummaryText = days <= 0 ? "\(exam.title) · 就是今天" : "\(exam.title) · 还有 \(days) 天"
+        } else {
+            examSummaryText = "倒排考前复习清单"
+        }
         cardCount = database.fetchKnowledgeCards(subject: nil, searchText: "").count
         weakPoints = Array(database.knowledgePointStats(subject: nil).filter { $0.notMasteredCount > 0 }.prefix(3))
 
