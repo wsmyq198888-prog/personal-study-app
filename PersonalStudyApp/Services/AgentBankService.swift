@@ -422,7 +422,7 @@ final class AgentBankCenter: ObservableObject {
                 // 文本提取失败降级：逐页原图视觉提取
                 for page in chunk {
                     do {
-                        let r = try await extractChunk(jobId: jobId, database: database, material: material, pages: [page], config: config, vision: true)
+                        let r = try await extractVisionWithRetry(jobId: jobId, database: database, material: material, page: page, config: config)
                         totalQuestions += r.questions; totalKnowledge += r.knowledge
                     } catch is CancellationError { throw CancellationError() }
                     catch { failures.append("第\(page.pageIndex + 1)页：\(chineseErrorMessage(error))") }
@@ -434,7 +434,7 @@ final class AgentBankCenter: ObservableObject {
             try checkCancelled(jobId)
             updateJob(id: jobId, statusText: "原图识别提取《\(material.title)》第 \(page.pageIndex + 1) 页（\(index + 1)/\(weakPages.count)）…", isRunning: true, isFailed: false)
             do {
-                let r = try await extractChunk(jobId: jobId, database: database, material: material, pages: [page], config: config, vision: true)
+                let r = try await extractVisionWithRetry(jobId: jobId, database: database, material: material, page: page, config: config)
                 totalQuestions += r.questions; totalKnowledge += r.knowledge
             } catch is CancellationError { throw CancellationError() }
             catch { failures.append("第\(page.pageIndex + 1)页：\(chineseErrorMessage(error))") }
@@ -449,6 +449,30 @@ final class AgentBankCenter: ObservableObject {
     private func pageBody(_ page: MaterialPage) -> String {
         [page.correctedText, page.ocrText, page.latexText]
             .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
+    }
+
+    /// 逐页视觉提取：失败自动重试 2 次（退避 3s/8s），单页失败不拖垮整批；
+    /// 成功页在 extractChunk 内即时入库，后续页失败已入库内容不丢。
+    private func extractVisionWithRetry(
+        jobId: String,
+        database: AppDatabase,
+        material: Material,
+        page: MaterialPage,
+        config: AIConfig
+    ) async throws -> (questions: Int, knowledge: Int) {
+        var lastError: Error?
+        for attempt in 0...2 {
+            try checkCancelled(jobId)
+            if attempt > 0 {
+                updateJob(id: jobId, statusText: "第 \(page.pageIndex + 1) 页提取失败，自动重试第 \(attempt) 次…", isRunning: true, isFailed: false)
+                try await Task.sleep(nanoseconds: UInt64(attempt == 1 ? 3_000_000_000 : 8_000_000_000))
+            }
+            do {
+                return try await extractChunk(jobId: jobId, database: database, material: material, pages: [page], config: config, vision: true)
+            } catch is CancellationError { throw CancellationError() }
+            catch { lastError = error }
+        }
+        throw lastError ?? AgentError.parseFailed
     }
 
     private func extractChunk(
@@ -491,26 +515,28 @@ final class AgentBankCenter: ObservableObject {
             ? prompt + "\n注意：附图是这一页原图，文本可能为空，请直接读图提取，pageIndex 照抄标注。"
             : prompt)
         if vision, let page = pages.first, let image = ImageStore.loadImage(fileName: page.imagePath) {
-            let maxSide: CGFloat = 1600
+            let maxSide: CGFloat = 1200
             let scale = min(1, maxSide / max(image.size.width, image.size.height))
             let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
             let resized = UIGraphicsImageRenderer(size: size).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-            userMessage.imageData = resized.jpegData(compressionQuality: 0.75)
+            userMessage.imageData = resized.jpegData(compressionQuality: 0.65)
         }
         let messages = [AIChatMessage(role: .system, text: "只输出合法 JSON。"), userMessage]
+        var extractConfig = config
+        extractConfig.streaming = true
         let stream = AIService.streamChat(
-            config: config, messages: messages, purpose: "agent-tag-bank-extract",
+            config: extractConfig, messages: messages, purpose: "agent-tag-bank-extract",
             contextId: material.id, useCache: !vision, database: database,
-            maxTokens: 8192, requestTimeout: 180, forceStrongModel: vision
+            maxTokens: vision ? 4096 : 8192, requestTimeout: 240, forceStrongModel: vision, bypassCircuit: true
         )
 
         let raw = try await collect(stream)
         var payload = AgentJSON.decode(ExtractedBankPayload.self, from: raw)
         if payload == nil {
-            let retryStream = AIService.streamChat(config: config,
+            let retryStream = AIService.streamChat(config: extractConfig,
                 messages: messages + [AIChatMessage(role: .user, text: "上次输出不是合法 JSON。只输出一个合法 JSON 对象，不要代码块，不要解释。")],
                 purpose: "agent-tag-bank-extract", contextId: material.id, useCache: false,
-                database: database, maxTokens: 8192, requestTimeout: 180, forceStrongModel: true)
+                database: database, maxTokens: vision ? 4096 : 8192, requestTimeout: 240, forceStrongModel: true, bypassCircuit: true)
             payload = AgentJSON.decode(ExtractedBankPayload.self, from: try await collect(retryStream))
         }
         guard let payload else {
@@ -729,8 +755,9 @@ final class AgentBankCenter: ObservableObject {
                     useCache: false,
                     database: database,
                     maxTokens: 2048,
-                    requestTimeout: 120,
-                    forceStrongModel: true
+                    requestTimeout: 240,
+                    forceStrongModel: true,
+                    bypassCircuit: true
                 )
 
                 let raw = try await collect(stream)

@@ -348,8 +348,8 @@ enum AIService {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 4
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForRequest = 240
+        config.timeoutIntervalForResource = 600
         return URLSession(configuration: config)
     }()
 
@@ -723,7 +723,8 @@ enum AIService {
         requestTimeout: TimeInterval = 120,
         forceStrongModel: Bool = false,
         temperature: Double = 0.3,
-        allowModelFallback: Bool = true
+        allowModelFallback: Bool = true,
+        bypassCircuit: Bool = false
     ) -> AsyncThrowingStream<AIStreamEvent, Error> {
         let dbBox = AISendableBox(database)
         return AsyncThrowingStream { continuation in
@@ -800,14 +801,14 @@ enum AIService {
                         })
                     let candidateEndpoints: [AIEndpoint] = configMatchesList
                         ? allEndpoints.filter {
-                            isEndpointHealthy(id: $0.id) &&
+                            (bypassCircuit || isEndpointHealthy(id: $0.id)) &&
                             !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                           }
                         : []
                     if configMatchesList && candidateEndpoints.isEmpty {
                         throw AIError.circuitOpen
                     }
-                    if !configMatchesList && !config.endpointId.isEmpty
+                    if !bypassCircuit && !configMatchesList && !config.endpointId.isEmpty
                         && !isEndpointHealthy(id: config.endpointId) {
                         throw AIError.circuitOpen
                     }
@@ -977,7 +978,7 @@ enum AIService {
                     }
                     // 预算/熔断/未配置不计入线路熔断失败数；
                     // 其余失败给试过的每条线路各记一次（连续 3 次熔断切备用）
-                    var countsTowardCircuit = true
+                    var countsTowardCircuit = !bypassCircuit
                     if let aiError = finalError as? AIError {
                         switch aiError {
                         case .budgetExceeded, .circuitOpen, .notConfigured, .invalidBaseURL:
