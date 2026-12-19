@@ -36,6 +36,11 @@ struct SettingsView: View {
     @State private var showingExporter = false
     @State private var exportDocument: BackupDocument?
     @State private var showingImporter = false
+    @State private var importerMode: ImporterMode = .restore
+    @State private var backupStats = BackupStats()
+    @AppStorage("backup.lastSummary") private var lastBackupSummary = ""
+
+    enum ImporterMode { case restore, checkOnly }
     @State private var pendingImportURL: URL?
     @State private var showingImportConfirmation = false
 
@@ -88,6 +93,7 @@ struct SettingsView: View {
             switch result {
             case .success:
                 BackupReminder.markBackedUp()
+                lastBackupSummary = backupStats.summaryText
                 DiagnosticLog.record(database: database, stage: "导出备份",
                                      message: "备份已保存")
                 refreshCounts()
@@ -108,18 +114,28 @@ struct SettingsView: View {
         ) { result in
             switch result {
             case .success(let url):
-                pendingImportURL = url
                 let didAccess = url.startAccessingSecurityScopedResource()
                 defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    let integrity = BackupService.integritySummary(data)
-                    importIntegrityText = integrity.message
-                    DiagnosticLog.record(database: database, stage: "导入备份完整性校验",
-                                         errorType: integrity.isValid ? "" : "integrityFailed",
-                                         message: integrity.message)
-                } else {
-                    importIntegrityText = "备份文件读取失败，导入可能不成功。"
+                guard let data = try? Data(contentsOf: url) else {
+                    showAlert(title: "操作失败", message: "备份文件读取失败，当前数据未被覆盖。")
+                    return
                 }
+                let integrity = BackupService.integritySummary(data)
+                DiagnosticLog.record(database: database, stage: importerMode == .checkOnly ? "检查备份完整性" : "导入备份完整性校验",
+                                     errorType: integrity.isValid ? "" : "integrityFailed",
+                                     message: integrity.message)
+                if importerMode == .checkOnly {
+                    showAlert(title: integrity.isValid ? "备份完整性检查通过" : "备份完整性检查未通过",
+                              message: integrity.message + (integrity.isValid ? "" : "该文件不能用于恢复，当前数据未被覆盖。"))
+                    return
+                }
+                guard integrity.isValid else {
+                    // 损坏备份不覆盖：校验未通过直接拦截，不进入覆盖确认
+                    showAlert(title: "无法恢复", message: integrity.message + "当前数据未被覆盖。")
+                    return
+                }
+                pendingImportURL = url
+                importIntegrityText = integrity.message
                 showingImportConfirmation = true
             case .failure(let error):
                 showAlert(title: "操作失败", message: chineseErrorMessage(error))
@@ -127,12 +143,12 @@ struct SettingsView: View {
         }
         .confirmationDialog(
             importIntegrityText.isEmpty
-                ? "导入会覆盖当前全部数据，确定吗？"
-                : "导入会覆盖当前全部数据，确定吗？\n完整性校验：\(importIntegrityText)",
+                ? "恢复会覆盖当前全部数据，确定吗？"
+                : "恢复会覆盖当前全部数据，确定吗？\n完整性校验：\(importIntegrityText)",
             isPresented: $showingImportConfirmation,
             titleVisibility: .visible
         ) {
-            Button("导入", role: .destructive) {
+            Button("恢复", role: .destructive) {
                 performImport()
             }
             Button("取消", role: .cancel) {
@@ -225,32 +241,51 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var backupSection: some View {
-                Section("备份与恢复") {
+                Section("数据与备份") {
                     if BackupReminder.needsReminder(hasData: counts.materials + counts.mistakes + counts.cards > 0) {
                         Label(BackupReminder.reminderText, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    LabeledContent("上次备份") {
+                    LabeledContent("上次备份时间") {
                         Text(BackupReminder.lastBackupText)
                             .foregroundStyle(.secondary)
                     }
+                    if !lastBackupSummary.isEmpty {
+                        Text("上次备份内容：\(lastBackupSummary)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("当前数据：\(backupStats.summaryText)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Button {
                         exportBackup()
                     } label: {
-                        Label("导出备份", systemImage: "square.and.arrow.up")
+                        Label("立即备份", systemImage: "square.and.arrow.up")
                     }
                     .tint(.green)
 
                     Button {
+                        importerMode = .restore
                         showingImporter = true
                     } label: {
-                        Label("导入备份", systemImage: "square.and.arrow.down")
+                        Label("从文件恢复", systemImage: "square.and.arrow.down")
                     }
                     .tint(AppTheme.accent(colorScheme))
 
-                    Text("备份包含全部学习数据、图片和 AI 问答缓存，不含 AI 密钥；文件请妥善保管，不要发给他人。覆盖安装或重装前先导出，装好后导入恢复；也兼容旧版备份。导出和导入前都会做完整性校验并提示结果。")
+                    Button {
+                        importerMode = .checkOnly
+                        showingImporter = true
+                    } label: {
+                        Label("检查备份完整性", systemImage: "checkmark.shield")
+                    }
+                    .tint(.teal)
+
+                    Text("备份包含全部学习数据：资料（含 PDF 逐页图片，原 PDF 文件 App 未保存）、错题原图与裁剪图、手写过程、复习历史、AI 解析、题库、知识库、你的手动修改，并带 SHA256 校验清单；不含 AI 密钥。文件请妥善保管，不要发给他人。覆盖安装或重签前先立即备份，装好后从文件恢复；损坏的备份会被拦截，不会覆盖当前数据；也兼容旧版备份。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
 
@@ -585,6 +620,7 @@ struct SettingsView: View {
     }
 
     private func refreshCounts() {
+        backupStats = BackupService.currentStats(database: database)
         counts = database.counts()
         aiUsage = database.aiUsageThisMonth()
         tokenTotals = database.aiTokenTotalsThisMonth()
@@ -592,6 +628,7 @@ struct SettingsView: View {
     }
 
     private func exportBackup() {
+        backupStats = BackupService.currentStats(database: database)
         do {
             let data = try BackupService.exportData(database: database)
             let integrity = BackupService.integritySummary(data)
@@ -623,11 +660,10 @@ struct SettingsView: View {
 
         do {
             let data = try Data(contentsOf: url)
-            try BackupService.importData(data, database: database)
-            BackupReminder.markBackedUp()
-            DiagnosticLog.record(database: database, stage: "导入备份", message: "备份已导入")
+            let report = try BackupService.importData(data, database: database)
+            DiagnosticLog.record(database: database, stage: "导入备份", message: report.message)
             refreshCounts()
-            showAlert(title: "操作成功", message: "备份已导入。检查资料与错题数量无误后，再继续使用。")
+            showAlert(title: "恢复成功", message: report.message)
         } catch {
             DiagnosticLog.record(database: database, stage: "导入备份失败", error: error)
             showAlert(title: "操作失败", message: chineseErrorMessage(error))

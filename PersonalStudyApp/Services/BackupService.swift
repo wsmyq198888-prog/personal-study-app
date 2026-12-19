@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 import GRDB
@@ -25,7 +26,7 @@ struct BackupDocument: FileDocument {
 
 struct BackupV2: Codable {
     var format = "personal-study-backup"
-    var version = 2
+    var version = 3
     var exportedAt: Date
     var materials: [Material]
     var materialPages: [MaterialPage]
@@ -42,6 +43,18 @@ struct BackupV2: Codable {
     var examChecklistItems: [ExamChecklistItem] = []
     var courseRecommendations: [CourseRecommendation] = []
     var knowledgeCardReviewLogs: [KnowledgeCardReviewLog] = []
+    // S01：题库/知识库/逐页知识地图/Agent档案/用户手动修改（纠偏记录）/知识点树
+    var questionBank: [BankQuestion] = []
+    var knowledgeBase: [KnowledgeBaseEntry] = []
+    var agentPageIndex: [AgentPageIndex] = []
+    var agentProfile: [AgentProfileRecord] = []
+    var correctionRecords: [CorrectionRecord] = []
+    var knowledgeNodes: [KnowledgeNode] = []
+    // 数据版本记录：导出时的 App 版本与数据库 schema 版本
+    var appVersion: String = ""
+    var schemaVersion: Int = 0
+    // SHA256 校验清单（v3 起；旧 v2 备份为 nil，仍可恢复但无校验）
+    var manifest: BackupManifest?
     var images: [String: String]
 
     // 兼容旧备份（无第三阶段新表字段）
@@ -66,6 +79,15 @@ struct BackupV2: Codable {
         courseRecommendations = try c.decodeIfPresent([CourseRecommendation].self, forKey: .courseRecommendations) ?? []
         // 旧备份无知识卡复习日志字段，默认空
         knowledgeCardReviewLogs = try c.decodeIfPresent([KnowledgeCardReviewLog].self, forKey: .knowledgeCardReviewLogs) ?? []
+        questionBank = try c.decodeIfPresent([BankQuestion].self, forKey: .questionBank) ?? []
+        knowledgeBase = try c.decodeIfPresent([KnowledgeBaseEntry].self, forKey: .knowledgeBase) ?? []
+        agentPageIndex = try c.decodeIfPresent([AgentPageIndex].self, forKey: .agentPageIndex) ?? []
+        agentProfile = try c.decodeIfPresent([AgentProfileRecord].self, forKey: .agentProfile) ?? []
+        correctionRecords = try c.decodeIfPresent([CorrectionRecord].self, forKey: .correctionRecords) ?? []
+        knowledgeNodes = try c.decodeIfPresent([KnowledgeNode].self, forKey: .knowledgeNodes) ?? []
+        appVersion = try c.decodeIfPresent(String.self, forKey: .appVersion) ?? ""
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 0
+        manifest = try c.decodeIfPresent(BackupManifest.self, forKey: .manifest)
         images = try c.decodeIfPresent([String: String].self, forKey: .images) ?? [:]
     }
 
@@ -77,6 +99,15 @@ struct BackupV2: Codable {
          examChecklistItems: [ExamChecklistItem] = [],
          courseRecommendations: [CourseRecommendation] = [],
          knowledgeCardReviewLogs: [KnowledgeCardReviewLog] = [],
+         questionBank: [BankQuestion] = [],
+         knowledgeBase: [KnowledgeBaseEntry] = [],
+         agentPageIndex: [AgentPageIndex] = [],
+         agentProfile: [AgentProfileRecord] = [],
+         correctionRecords: [CorrectionRecord] = [],
+         knowledgeNodes: [KnowledgeNode] = [],
+         appVersion: String = "",
+         schemaVersion: Int = 0,
+         manifest: BackupManifest? = nil,
          images: [String: String]) {
         self.exportedAt = exportedAt
         self.materials = materials
@@ -94,14 +125,150 @@ struct BackupV2: Codable {
         self.examChecklistItems = examChecklistItems
         self.courseRecommendations = courseRecommendations
         self.knowledgeCardReviewLogs = knowledgeCardReviewLogs
+        self.questionBank = questionBank
+        self.knowledgeBase = knowledgeBase
+        self.agentPageIndex = agentPageIndex
+        self.agentProfile = agentProfile
+        self.correctionRecords = correctionRecords
+        self.knowledgeNodes = knowledgeNodes
+        self.appVersion = appVersion
+        self.schemaVersion = schemaVersion
+        self.manifest = manifest
         self.images = images
     }
 
     enum CodingKeys: String, CodingKey {
         case format, version, exportedAt, materials, materialPages, mistakes, reviewLogs
         case knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns
-        case studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs, images
+        case studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs
+        case questionBank, knowledgeBase, agentPageIndex, agentProfile, correctionRecords, knowledgeNodes
+        case appVersion, schemaVersion, manifest, images
     }
+}
+
+/// S01 校验清单：各类记录数量 + 每张图片的 SHA256/字节数 + 整体内容哈希。
+/// 恢复前先验清单，任一不一致直接拒绝，当前数据不被覆盖。
+struct BackupManifest: Codable, Equatable {
+    var counts: [String: Int]
+    var imageSHA256: [String: String]
+    var imageBytes: [String: Int]
+    var contentSHA256: String
+}
+
+enum BackupChecksum {
+    static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func allCounts(for backup: BackupV2) -> [String: Int] {
+        [
+            "materials": backup.materials.count,
+            "materialPages": backup.materialPages.count,
+            "mistakes": backup.mistakes.count,
+            "reviewLogs": backup.reviewLogs.count,
+            "knowledgeCards": backup.knowledgeCards.count,
+            "aiCacheEntries": backup.aiCacheEntries.count,
+            "aiUsageLogs": backup.aiUsageLogs.count,
+            "courseLinks": backup.courseLinks.count,
+            "examPlans": backup.examPlans.count,
+            "checkIns": backup.checkIns.count,
+            "studyGoals": backup.studyGoals.count,
+            "goalTasks": backup.goalTasks.count,
+            "examChecklistItems": backup.examChecklistItems.count,
+            "courseRecommendations": backup.courseRecommendations.count,
+            "knowledgeCardReviewLogs": backup.knowledgeCardReviewLogs.count,
+            "questionBank": backup.questionBank.count,
+            "knowledgeBase": backup.knowledgeBase.count,
+            "agentPageIndex": backup.agentPageIndex.count,
+            "agentProfile": backup.agentProfile.count,
+            "correctionRecords": backup.correctionRecords.count,
+            "knowledgeNodes": backup.knowledgeNodes.count,
+            "images": backup.images.count
+        ]
+    }
+
+    /// 内容哈希的规范编码：去掉 manifest 本身，其余字段 sortedKeys+iso8601。
+    /// 导出与校验用同一编码；导出后立即自检，编码不稳定会在备份时就报错，不会存出坏备份。
+    static func canonicalData(_ backup: BackupV2) throws -> Data {
+        var copy = backup
+        copy.manifest = nil
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(copy)
+    }
+
+    static func makeManifest(for backup: BackupV2, imageData: [String: Data]) throws -> BackupManifest {
+        var imageSHA256: [String: String] = [:]
+        var imageBytes: [String: Int] = [:]
+        for (name, data) in imageData {
+            imageSHA256[name] = sha256Hex(data)
+            imageBytes[name] = data.count
+        }
+        return BackupManifest(
+            counts: allCounts(for: backup),
+            imageSHA256: imageSHA256,
+            imageBytes: imageBytes,
+            contentSHA256: sha256Hex(try canonicalData(backup))
+        )
+    }
+
+    /// 旧 v2 备份无清单直接通过（界面会明示未校验）；v3 必须带清单，
+    /// 删掉清单不能绕过校验。有清单则逐项核对，任一不一致抛错拒绝恢复。
+    /// 注意：未来给 BackupV2 加字段必须 bump version，并对旧版本跳过 contentSHA256，
+    /// 否则旧备份 decode 补默认值后重编码哈希必然不一致、会被误拒绝。
+    static func verify(_ backup: BackupV2) throws {
+        guard let manifest = backup.manifest else {
+            if backup.version >= 3 {
+                throw BackupError.invalidFile("备份校验失败：v3 备份缺少校验清单（文件可能已损坏），已拒绝恢复，当前数据未被覆盖。")
+            }
+            return
+        }
+        let actual = allCounts(for: backup)
+        for (key, expected) in manifest.counts {
+            guard actual[key] == expected else {
+                throw BackupError.invalidFile("备份校验失败：\(key) 数量与校验清单不一致，已拒绝恢复，当前数据未被覆盖。")
+            }
+        }
+        for name in manifest.imageSHA256.keys where backup.images[name] == nil {
+            throw BackupError.invalidFile("备份校验失败：清单中的图片缺失，已拒绝恢复，当前数据未被覆盖。")
+        }
+        for (name, base64) in backup.images {
+            guard let data = Data(base64Encoded: base64),
+                  manifest.imageSHA256[name] == sha256Hex(data),
+                  manifest.imageBytes[name] == data.count else {
+                throw BackupError.invalidFile("备份校验失败：图片内容已损坏，已拒绝恢复，当前数据未被覆盖。")
+            }
+        }
+        guard manifest.contentSHA256 == sha256Hex(try canonicalData(backup)) else {
+            throw BackupError.invalidFile("备份校验失败：文件内容与校验清单不一致（可能已损坏或被改动），已拒绝恢复，当前数据未被覆盖。")
+        }
+    }
+}
+
+/// 当前数据真实统计（设置页「数据与备份」展示，数字来自数据库与图片目录实测）。
+struct BackupStats {
+    var materials = 0
+    var pages = 0
+    var mistakes = 0
+    var reviewLogs = 0
+    var cards = 0
+    var bankQuestions = 0
+    var knowledgeEntries = 0
+    var corrections = 0
+    var imageFiles = 0
+    var imageBytes: Int64 = 0
+
+    var summaryText: String {
+        let mb = Double(imageBytes) / 1_048_576
+        return "资料 \(materials) 份（\(pages) 页）· 错题 \(mistakes) 道 · 复习记录 \(reviewLogs) 条 · 知识卡 \(cards) 张 · 题库 \(bankQuestions) 题 · 知识库 \(knowledgeEntries) 条 · 手动修改 \(corrections) 条 · 图片 \(imageFiles) 张（\(String(format: "%.1f", mb)) MB）"
+    }
+}
+
+/// 恢复完成报告：回读核对后的真实数量，展示给用户验收。
+struct RestoreReport {
+    var message: String
+    var verifiedImageCount: Int
 }
 
 enum BackupError: LocalizedError {
@@ -130,7 +297,11 @@ enum BackupService {
     }
 
     static func exportData(database: AppDatabase) throws -> Data {
-        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs) = try database.write { db in
+        // S01：全部用户数据表在同一事务内读取，保证备份是同一时刻的一致快照。
+        // 不进备份：embedding_chunks（派生向量，可重建）、agent_tasks（任务队列）、
+        // agent_actions（撤销日志）、diagnostic_logs（本地诊断）——恢复时一并清空防串数据。
+        // API Key 只存 Keychain，从不读入备份。
+        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs, questionBank, knowledgeBase, agentPageIndex, agentProfile, correctionRecords, knowledgeNodes) = try database.write { db in
             let materials = try Material.fetchAll(db)
             let materialPages = try MaterialPage.fetchAll(db)
             let mistakes = try Mistake.fetchAll(db)
@@ -146,7 +317,13 @@ enum BackupService {
             let examChecklistItems = try ExamChecklistItem.fetchAll(db)
             let courseRecommendations = try CourseRecommendation.fetchAll(db)
             let knowledgeCardReviewLogs = try KnowledgeCardReviewLog.fetchAll(db)
-            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs)
+            let questionBank = try BankQuestion.fetchAll(db)
+            let knowledgeBase = try KnowledgeBaseEntry.fetchAll(db)
+            let agentPageIndex = try AgentPageIndex.fetchAll(db)
+            let agentProfile = try AgentProfileRecord.fetchAll(db)
+            let correctionRecords = try CorrectionRecord.fetchAll(db)
+            let knowledgeNodes = try KnowledgeNode.fetchAll(db)
+            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns, studyGoals, goalTasks, examChecklistItems, courseRecommendations, knowledgeCardReviewLogs, questionBank, knowledgeBase, agentPageIndex, agentProfile, correctionRecords, knowledgeNodes)
         }
 
         var imageNames = Set<String>()
@@ -159,13 +336,15 @@ enum BackupService {
         }
 
         var images: [String: String] = [:]
+        var imageData: [String: Data] = [:]
         for name in imageNames {
             if let data = ImageStore.loadData(fileName: name) {
                 images[name] = data.base64EncodedString()
+                imageData[name] = data
             }
         }
 
-        let backup = BackupV2(
+        var backup = BackupV2(
             exportedAt: Date(),
             materials: materials,
             materialPages: materialPages,
@@ -182,13 +361,28 @@ enum BackupService {
             examChecklistItems: examChecklistItems,
             courseRecommendations: courseRecommendations,
             knowledgeCardReviewLogs: knowledgeCardReviewLogs,
+            questionBank: questionBank,
+            knowledgeBase: knowledgeBase,
+            agentPageIndex: agentPageIndex,
+            agentProfile: agentProfile,
+            correctionRecords: correctionRecords,
+            knowledgeNodes: knowledgeNodes,
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            schemaVersion: AppDatabase.schemaVersion,
             images: images
         )
+        backup.manifest = try BackupChecksum.makeManifest(for: backup, imageData: imageData)
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(backup)
+        let data = try encoder.encode(backup)
+        // 导出自检：刚生成的备份必须能通过完整性校验，否则报错而不是存出坏备份
+        let selfCheck = integritySummary(data)
+        guard selfCheck.isValid else {
+            throw BackupError.invalidFile("备份生成后自检未通过（\(selfCheck.message)），未保存，请重试。")
+        }
+        return data
     }
 
     struct IntegritySummary {
@@ -199,9 +393,74 @@ enum BackupService {
         var cardCount: Int = 0
         var imageCount: Int = 0
         var missingImageCount: Int = 0
+        var reviewLogCount: Int = 0
+        var bankCount: Int = 0
+        var knowledgeCount: Int = 0
+        var correctionCount: Int = 0
+        var hasManifest: Bool = false
     }
 
-    /// 备份完整性校验：格式/版本/引用关系/图片齐全度。只校验不写入。
+    /// 设置页统计：数据库 COUNT + 图片目录实测，数字真实不估算。
+    static func currentStats(database: AppDatabase) -> BackupStats {
+        var stats = BackupStats()
+        if let writer = database.dbWriter {
+            let counts = try? writer.read { db -> [String: Int] in
+                var result: [String: Int] = [:]
+                for table in ["materials", "material_pages", "mistakes", "review_logs",
+                              "knowledge_cards", "question_bank", "knowledge_base", "correction_records"] {
+                    result[table] = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)") ?? 0
+                }
+                return result
+            }
+            if let counts {
+                stats.materials = counts["materials"] ?? 0
+                stats.pages = counts["material_pages"] ?? 0
+                stats.mistakes = counts["mistakes"] ?? 0
+                stats.reviewLogs = counts["review_logs"] ?? 0
+                stats.cards = counts["knowledge_cards"] ?? 0
+                stats.bankQuestions = counts["question_bank"] ?? 0
+                stats.knowledgeEntries = counts["knowledge_base"] ?? 0
+                stats.corrections = counts["correction_records"] ?? 0
+            }
+        }
+        for name in ImageStore.allFileNames() {
+            if let data = ImageStore.loadData(fileName: name) {
+                stats.imageFiles += 1
+                stats.imageBytes += Int64(data.count)
+            }
+        }
+        return stats
+    }
+
+    /// 引用关系校验（deepseek-v4-pro 写，协调者修正 materialId 非可选）：任一悬空引用拒绝恢复。
+    static func validateReferences(_ backup: BackupV2) throws {
+        let materialIDs = Set(backup.materials.map(\.id))
+        for page in backup.materialPages where !materialIDs.contains(page.materialId) {
+            throw BackupError.brokenReference
+        }
+        let mistakeIDs = Set(backup.mistakes.map(\.id))
+        for log in backup.reviewLogs where !mistakeIDs.contains(log.mistakeId) {
+            throw BackupError.brokenReference
+        }
+        let cardIDs = Set(backup.knowledgeCards.map(\.id))
+        for log in backup.knowledgeCardReviewLogs where !cardIDs.contains(log.cardId) {
+            throw BackupError.brokenReference
+        }
+        let goalIDs = Set(backup.studyGoals.map(\.id))
+        for task in backup.goalTasks where !goalIDs.contains(task.goalId) {
+            throw BackupError.brokenReference
+        }
+        let examIDs = Set(backup.examPlans.map(\.id))
+        for item in backup.examChecklistItems where !examIDs.contains(item.examId) {
+            throw BackupError.brokenReference
+        }
+        for entry in backup.agentPageIndex where !entry.materialId.isEmpty && !materialIDs.contains(entry.materialId) {
+            throw BackupError.brokenReference
+        }
+        // questionBank/knowledgeBase 的来源 ID 允许悬空（来源资料/错题可能已删），不强制。
+    }
+
+    /// 备份完整性校验：格式/版本/SHA256清单/引用关系/图片齐全度。只校验不写入。
     static func integritySummary(_ data: Data) -> IntegritySummary {
         guard data.count <= 300 * 1024 * 1024 else {
             return IntegritySummary(isValid: false, message: "备份文件过大（超过 300MB），不能导入。")
@@ -219,8 +478,14 @@ enum BackupService {
         guard let backup = try? decoder.decode(BackupV2.self, from: data) else {
             return IntegritySummary(isValid: false, message: "备份文件无法识别或已损坏，不能导入。")
         }
-        guard backup.version == 2 else {
+        guard backup.version == 2 || backup.version == 3 else {
             return IntegritySummary(isValid: false, message: "不支持的备份版本（v\(backup.version)），不能导入。")
+        }
+        // SHA256 校验清单：内容被改动/损坏在此拦截，恢复不会覆盖当前数据
+        do {
+            try BackupChecksum.verify(backup)
+        } catch {
+            return IntegritySummary(isValid: false, message: chineseErrorMessage(error))
         }
         let materialIDs = Set(backup.materials.map { $0.id })
         let brokenPages = backup.materialPages.filter { !materialIDs.contains($0.materialId) }.count
@@ -240,9 +505,17 @@ enum BackupService {
             mistakeCount: backup.mistakes.count,
             cardCount: backup.knowledgeCards.count,
             imageCount: backup.images.count,
-            missingImageCount: missing)
+            missingImageCount: missing,
+            reviewLogCount: backup.reviewLogs.count,
+            bankCount: backup.questionBank.count,
+            knowledgeCount: backup.knowledgeBase.count,
+            correctionCount: backup.correctionRecords.count,
+            hasManifest: backup.manifest != nil)
         var parts = ["资料 \(summary.materialCount) 份", "错题 \(summary.mistakeCount) 道",
-                     "知识卡 \(summary.cardCount) 张", "图片 \(summary.imageCount) 张"]
+                     "复习记录 \(summary.reviewLogCount) 条", "知识卡 \(summary.cardCount) 张",
+                     "题库 \(summary.bankCount) 题", "知识库 \(summary.knowledgeCount) 条",
+                     "手动修改 \(summary.correctionCount) 条", "图片 \(summary.imageCount) 张"]
+        parts.append(summary.hasManifest ? "SHA256 校验清单通过" : "旧版备份无校验清单（恢复后题库/知识库/手动修改将被清空）")
         if missing > 0 { parts.append("缺失图片 \(missing) 张（导入后这些图会是空的）") }
         if brokenPages > 0 || brokenLogs > 0 {
             parts.append("引用损坏 \(brokenPages + brokenLogs) 处，不能导入")
@@ -251,7 +524,8 @@ enum BackupService {
         return summary
     }
 
-    static func importData(_ data: Data, database: AppDatabase) throws {
+    @discardableResult
+    static func importData(_ data: Data, database: AppDatabase) throws -> RestoreReport {
         // 审计修复：导入大小上限，防止超大/恶意备份耗尽内存
         guard data.count <= 300 * 1024 * 1024 else {
             throw BackupError.invalidFile("备份文件过大（超过 300MB），已拒绝导入")
@@ -272,25 +546,15 @@ enum BackupService {
                 throw BackupError.invalidFile("备份文件无法识别或已损坏")
             }
 
-            guard backup.version == 2 else {
+            guard backup.version == 2 || backup.version == 3 else {
                 throw BackupError.unsupportedVersion
             }
 
-            let materialIDs = Set(backup.materials.map(\.id))
-            for page in backup.materialPages {
-                guard materialIDs.contains(page.materialId) else {
-                    throw BackupError.brokenReference
-                }
-            }
+            // 恢复前完整校验：SHA256 清单 + 引用关系，任一失败不触碰当前数据
+            try BackupChecksum.verify(backup)
+            try validateReferences(backup)
 
-            let mistakeIDs = Set(backup.mistakes.map(\.id))
-            for log in backup.reviewLogs {
-                guard mistakeIDs.contains(log.mistakeId) else {
-                    throw BackupError.brokenReference
-                }
-            }
-
-            try replaceAll(
+            return try replaceAll(
                 materials: backup.materials,
                 materialPages: backup.materialPages,
                 mistakes: backup.mistakes,
@@ -306,6 +570,13 @@ enum BackupService {
                 examChecklistItems: backup.examChecklistItems,
                 courseRecommendations: backup.courseRecommendations,
                 knowledgeCardReviewLogs: backup.knowledgeCardReviewLogs,
+                questionBank: backup.questionBank,
+                knowledgeBase: backup.knowledgeBase,
+                agentPageIndex: backup.agentPageIndex,
+                agentProfile: backup.agentProfile,
+                correctionRecords: backup.correctionRecords,
+                knowledgeNodes: backup.knowledgeNodes,
+                manifest: backup.manifest,
                 images: backup.images,
                 database: database
             )
@@ -453,7 +724,7 @@ enum BackupService {
                 )
             }
 
-            try replaceAll(
+            return try replaceAll(
                 materials: materials,
                 materialPages: materialPages,
                 mistakes: mistakes,
@@ -491,9 +762,16 @@ enum BackupService {
         examChecklistItems: [ExamChecklistItem],
         courseRecommendations: [CourseRecommendation],
         knowledgeCardReviewLogs: [KnowledgeCardReviewLog],
+        questionBank: [BankQuestion] = [],
+        knowledgeBase: [KnowledgeBaseEntry] = [],
+        agentPageIndex: [AgentPageIndex] = [],
+        agentProfile: [AgentProfileRecord] = [],
+        correctionRecords: [CorrectionRecord] = [],
+        knowledgeNodes: [KnowledgeNode] = [],
+        manifest: BackupManifest? = nil,
         images: [String: String],
         database: AppDatabase
-    ) throws {
+    ) throws -> RestoreReport {
         // 审计修复（P1 原子性）：先完整校验，再把图片写到全新文件名（永不覆盖旧图），
         // DB 事务成为唯一提交点；事务失败只删暂存新图，旧数据与旧图完好。
         func ensureUniqueIDs<T>(_ items: [T], _ id: (T) -> String) throws {
@@ -520,6 +798,12 @@ enum BackupService {
         try ensureUniqueIDs(examChecklistItems, \.id)
         try ensureUniqueIDs(courseRecommendations, \.id)
         try ensureUniqueIDs(knowledgeCardReviewLogs, \.id)
+        try ensureUniqueIDs(questionBank, \.id)
+        try ensureUniqueIDs(knowledgeBase, \.id)
+        try ensureUniqueIDs(agentPageIndex, \.id)
+        try ensureUniqueIDs(agentProfile, \.id)
+        try ensureUniqueIDs(correctionRecords, \.id)
+        try ensureUniqueIDs(knowledgeNodes, \.id)
 
         var imageData: [String: Data] = [:]
         for (name, base64) in images {
@@ -580,6 +864,15 @@ enum BackupService {
             try db.execute(sql: "DELETE FROM embedding_chunks")
             // 任务队列指向旧数据：导入后清空，防止打开 App 时对不存在的资料/错题误续跑
             try db.execute(sql: "DELETE FROM agent_tasks")
+            // 撤销日志指向旧数据：导入后清空，防止撤销到不存在的记录
+            try db.execute(sql: "DELETE FROM agent_actions")
+            // S01 新表：与备份严格一致，旧备份无此数据时清空（不与恢复后数据混杂）
+            try db.execute(sql: "DELETE FROM question_bank")
+            try db.execute(sql: "DELETE FROM knowledge_base")
+            try db.execute(sql: "DELETE FROM agent_page_index")
+            try db.execute(sql: "DELETE FROM agent_profile")
+            try db.execute(sql: "DELETE FROM correction_records")
+            try db.execute(sql: "DELETE FROM knowledge_nodes")
             try Mistake.deleteAll(db)
             try MaterialPage.deleteAll(db)
             try Material.deleteAll(db)
@@ -629,6 +922,24 @@ enum BackupService {
             for rec in courseRecommendations {
                 try rec.insert(db)
             }
+            for node in knowledgeNodes {
+                try node.insert(db)
+            }
+            for question in questionBank {
+                try question.insert(db)
+            }
+            for entry in knowledgeBase {
+                try entry.insert(db)
+            }
+            for entry in agentPageIndex {
+                try entry.insert(db)
+            }
+            for profile in agentProfile {
+                try profile.insert(db)
+            }
+            for record in correctionRecords {
+                try record.insert(db)
+            }
             }
         } catch {
             // 事务失败：只清理暂存新图，旧数据库与旧图片保持原样
@@ -649,7 +960,55 @@ enum BackupService {
             ImageStore.delete(fileName: name)
         }
 
+        // 知识点树预置骨架补齐（旧备份无节点时靠种子恢复，用户自建节点已随备份恢复）
+        if let writer = database.dbWriter {
+            KnowledgeTree.ensureSeeded(writer: writer)
+        }
+
+        // 恢复后回读核对：数量与备份一致、每张图片可读且哈希一致，才报告成功
+        // 数据此时已提交：回读问题只记警告如实报告，不抛错误报“恢复失败”
+        var verifiedImages = 0
+        var imageWarnings: [String] = []
+        for (originalName, newName) in nameMap {
+            guard let data = ImageStore.loadData(fileName: newName) else {
+                imageWarnings.append("图片回读失败（\(originalName)）")
+                continue
+            }
+            if let expected = manifest?.imageSHA256[originalName],
+               BackupChecksum.sha256Hex(data) != expected {
+                imageWarnings.append("图片校验不一致（\(originalName)）")
+                continue
+            }
+            verifiedImages += 1
+        }
+        var readbackNote = ""
+        if let writer = database.dbWriter {
+            let counts = try? writer.read { db -> [String: Int] in
+                var result: [String: Int] = [:]
+                for table in ["materials", "material_pages", "mistakes", "review_logs",
+                              "knowledge_cards", "question_bank", "knowledge_base", "correction_records"] {
+                    result[table] = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)") ?? -1
+                }
+                return result
+            }
+            if let counts {
+                let expected: [String: Int] = [
+                    "materials": materials.count, "material_pages": materialPages.count,
+                    "mistakes": mistakes.count, "review_logs": reviewLogs.count,
+                    "knowledge_cards": knowledgeCards.count, "question_bank": questionBank.count,
+                    "knowledge_base": knowledgeBase.count, "correction_records": correctionRecords.count
+                ]
+                let mismatched = expected.filter { counts[$0.key] != $0.value }.map(\.key)
+                readbackNote = mismatched.isEmpty
+                    ? "回读核对通过：数量与备份一致。"
+                    : "回读核对发现数量不一致（\(mismatched.joined(separator: "、"))），请检查后重新恢复。"
+            }
+        }
+
         database.bumpDataVersion()
+        let warningText = imageWarnings.isEmpty ? "" : "警告：\(imageWarnings.joined(separator: "；"))，建议重新恢复一次备份。"
+        let message = "恢复完成：资料 \(materials.count) 份（\(materialPages.count) 页）、错题 \(mistakes.count) 道、复习记录 \(reviewLogs.count) 条、知识卡 \(knowledgeCards.count) 张、题库 \(questionBank.count) 题、知识库 \(knowledgeBase.count) 条、手动修改 \(correctionRecords.count) 条、图片 \(verifiedImages) 张已校验。\(readbackNote)\(warningText)"
+        return RestoreReport(message: message, verifiedImageCount: verifiedImages)
     }
 
     private struct Peek: Decodable {

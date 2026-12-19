@@ -309,11 +309,11 @@ enum BackupReminder {
     }
 
     static var lastBackupText: String {
-        guard let last = lastBackupDate else { return "从未导出备份" }
+        guard let last = lastBackupDate else { return "从未备份" }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "M月d日 HH:mm"
-        return "上次备份：\(formatter.string(from: last))"
+        return formatter.string(from: last)
     }
 }
 
