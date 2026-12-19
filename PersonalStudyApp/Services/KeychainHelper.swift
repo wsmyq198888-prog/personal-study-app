@@ -60,7 +60,11 @@ enum KeychainHelper {
 }
 
 enum AISettingsKeys {
+    // 主模型槽位（看图讲解）；沿用旧键名，覆盖安装不丢已填配置
     static let apiKey = "ai_api_key"
     static let baseURL = "ai_base_url"
     static let modelName = "ai_model_name"
+    // 轻量模型槽位（打标签），与主模型共用接口地址
+    static let lightAPIKey = "ai_light_api_key"
+    static let lightModelName = "ai_light_model_name"
 }
