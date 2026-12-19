@@ -516,6 +516,8 @@ enum BackupService {
             try CourseLink.deleteAll(db)
             try ExamPlan.deleteAll(db)
             try CheckIn.deleteAll(db)
+            // 向量是派生数据不进备份：导入后清空，后台按新数据重建
+            try db.execute(sql: "DELETE FROM embedding_chunks")
             try Mistake.deleteAll(db)
             try MaterialPage.deleteAll(db)
             try Material.deleteAll(db)

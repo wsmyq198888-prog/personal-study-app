@@ -1,5 +1,6 @@
 // PersonalStudyApp/Database/SemanticSearch.swift
 import Foundation
+import GRDB
 
 struct SemanticResult: Identifiable {
     enum Kind {
@@ -17,6 +18,8 @@ struct SemanticResult: Identifiable {
     let score: Double
     let subject: Subject
     let matchedTerms: [String]
+    /// 命中来源说明：关键词+语义 / 仅关键词 / 仅语义相近
+    var relevanceNote: String = ""
 }
 
 enum SemanticSearchService {
@@ -399,4 +402,244 @@ enum SemanticSearchService {
         guard !slice.isEmpty else { return fallback }
         return slice + (text.count > 100 ? "…" : "")
     }
+
+    // MARK: - 端侧语义 + FTS5 混合检索（v1.1.2）
+
+    struct HybridOutcome {
+        let results: [SemanticResult]
+        /// 给界面如实展示的后端说明（端侧模型/降级原因）
+        let backendNote: String
+        let usedVector: Bool
+    }
+
+    /// 三路融合：FTS5 trigram bm25 + 本地关键词打分（短词/扩展词兜底）
+    /// + 端侧向量余弦。向量不可用时自动降级前两路并在 backendNote 说明。
+    /// terms 为云端扩展词时即「云端扩展 + 端侧融合」，为空/仅原词即纯端侧。
+    static func hybridSearch(query: String, terms: [String], database: AppDatabase, limit: Int = 30) async -> HybridOutcome {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return HybridOutcome(results: [], backendNote: "", usedVector: false)
+        }
+        let allTerms = terms.isEmpty ? [trimmed] : terms
+
+        // 关键词路（现有本地打分，含标题/元信息权重）
+        let keywordResults = await MainActor.run {
+            search(query: trimmed, terms: allTerms, database: database, limit: 60)
+        }
+        var keywordScore: [String: Double] = [:]
+        var byId: [String: SemanticResult] = [:]
+        for result in keywordResults {
+            keywordScore[result.id] = result.score
+            byId[result.id] = result
+        }
+
+        // FTS5 路（trigram 需 >=3 字；bm25 越小越相关）
+        let ftsScore = ftsScores(terms: [trimmed] + allTerms, database: database)
+        for (id, score) in ftsScore {
+            keywordScore[id] = max(keywordScore[id] ?? 0, score)
+        }
+
+        // 向量路
+        let engine = OnDeviceEmbeddingEngine.shared
+        let backend = await engine.prepare(timeoutSeconds: 8)
+        var vectorScore: [String: Double] = [:]   // 归一化 0...1
+        var vectorChunk: [String: String] = [:]
+        var backendNote = ""
+        var usedVector = false
+
+        if backend == .unavailable {
+            backendNote = "本机语义模型不可用，本次已降级为全文关键词检索（FTS5），结果仍可正常打开。"
+        } else if let queryVector = engine.embed(trimmed) {
+            let hits = vectorHits(queryVector: queryVector, modelId: engine.modelId, database: database)
+            if hits.isEmpty {
+                backendNote = "端侧语义索引尚未建立或正在建立，本次先按全文关键词排序；索引完成后意思相近的内容也能找到。"
+            } else {
+                usedVector = true
+                backendNote = "端侧语义（离线 · \(backend.displayName)）+ 全文关键词融合排序，不联网、不扣费。中文语义效果因资料而异，请以原文为准。"
+                for hit in hits {
+                    vectorScore[hit.id] = hit.normalized
+                    vectorChunk[hit.id] = hit.chunkText
+                }
+            }
+        } else {
+            backendNote = "本机语义模型未能处理本次查询，已降级为全文关键词检索（FTS5）。"
+        }
+
+        // 向量独有命中补齐结果对象（资料页/错题详情跳转复用现有字段）
+        for id in vectorScore.keys where byId[id] == nil {
+            if let built = buildResult(id: id, chunkText: vectorChunk[id] ?? "", database: database) {
+                byId[id] = built
+            }
+        }
+
+        var fused: [(result: SemanticResult, final: Double)] = []
+        for (id, result) in byId {
+            let kw = keywordScore[id] ?? 0
+            let vec = vectorScore[id] ?? 0
+            guard kw > 0 || vec > 0 else { continue }
+            let final = 0.55 * kw + 0.45 * vec
+            var item = result
+            if kw > 0 && vec > 0 {
+                item.relevanceNote = "关键词+语义"
+            } else if vec > 0 {
+                item.relevanceNote = "仅语义相近"
+                if let chunk = vectorChunk[id], !chunk.isEmpty {
+                    item = SemanticResult(
+                        id: item.id, kind: item.kind, material: item.material,
+                        page: item.page, mistake: item.mistake, title: item.title,
+                        snippet: snippetFromChunk(chunk), score: item.score,
+                        subject: item.subject, matchedTerms: item.matchedTerms,
+                        relevanceNote: item.relevanceNote)
+                }
+            } else {
+                item.relevanceNote = usedVector ? "仅关键词" : "关键词"
+            }
+            fused.append((item, final))
+        }
+
+        fused.sort { $0.final > $1.final }
+        let maxFinal = fused.first?.final ?? 0
+        let results = fused.prefix(max(1, limit)).map { entry -> SemanticResult in
+            var item = entry.result
+            item = SemanticResult(
+                id: item.id, kind: item.kind, material: item.material,
+                page: item.page, mistake: item.mistake, title: item.title,
+                snippet: item.snippet,
+                score: maxFinal > 0 ? min(1, entry.final / maxFinal) : 0,
+                subject: item.subject, matchedTerms: item.matchedTerms,
+                relevanceNote: item.relevanceNote)
+            return item
+        }
+        return HybridOutcome(results: results, backendNote: backendNote, usedVector: usedVector)
+    }
+
+    /// FTS5 bm25 分数归一化到 0...1（id 形如 page-<id> / mistake-<id>）
+    private static func ftsScores(terms: [String], database: AppDatabase) -> [String: Double] {
+        let usable = terms
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 3 }
+        guard !usable.isEmpty, let writer = database.dbWriter else { return [:] }
+        let matchExpr = usable
+            .map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            .joined(separator: " OR ")
+
+        var raw: [String: Double] = [:]  // bm25 原始值（负数，越小越好）
+        try? writer.read { db in
+            let pageRows = try Row.fetchAll(db, sql: """
+                SELECT pageId AS sid, bm25(material_pages_fts) AS rank
+                FROM material_pages_fts WHERE material_pages_fts MATCH ?
+                ORDER BY rank ASC LIMIT 60
+                """, arguments: [matchExpr])
+            for row in pageRows {
+                let sid: String = row["sid"] ?? ""
+                if !sid.isEmpty { raw["page-\(sid)"] = row["rank"] ?? 0 }
+            }
+            let mistakeRows = try Row.fetchAll(db, sql: """
+                SELECT mistakeId AS sid, bm25(mistakes_fts) AS rank
+                FROM mistakes_fts WHERE mistakes_fts MATCH ?
+                ORDER BY rank ASC LIMIT 60
+                """, arguments: [matchExpr])
+            for row in mistakeRows {
+                let sid: String = row["sid"] ?? ""
+                if !sid.isEmpty { raw["mistake-\(sid)"] = row["rank"] ?? 0 }
+            }
+        }
+        guard !raw.isEmpty else { return [:] }
+        // sigmoid 变换：bm25=-6 -> 0.997，-2 -> 0.88，0 -> 0.5，再按最大值归一
+        let transformed = raw.mapValues { 1.0 / (1.0 + exp($0)) }
+        let maxValue = transformed.values.max() ?? 1
+        guard maxValue > 0 else { return [:] }
+        return transformed.mapValues { $0 / maxValue }
+    }
+
+    private struct VectorHit {
+        let id: String
+        let cosine: Double
+        let normalized: Double
+        let chunkText: String
+    }
+
+    /// 暴力余弦：单用户几千分块直接全扫，不引入向量数据库依赖。
+    /// 只比当前 modelId 的向量，防不同模型混比。
+    private static func vectorHits(queryVector: [Float], modelId: String, database: AppDatabase) -> [VectorHit] {
+        guard let writer = database.dbWriter, !modelId.isEmpty else { return [] }
+        var best: [String: (cosine: Double, chunk: String)] = [:]
+        try? writer.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT sourceKind, sourceId, chunkText, vector
+                FROM embedding_chunks WHERE modelId = ?
+                """, arguments: [modelId])
+            for row in rows {
+                guard let blob: Data = row["vector"],
+                      let vector = OnDeviceEmbeddingEngine.vector(from: blob),
+                      let cosine = OnDeviceEmbeddingEngine.cosine(queryVector, vector)
+                else { continue }
+                let kind: String = row["sourceKind"] ?? ""
+                let sourceId: String = row["sourceId"] ?? ""
+                guard !sourceId.isEmpty else { continue }
+                let id = (kind == "page" ? "page-" : "mistake-") + sourceId
+                if cosine > (best[id]?.cosine ?? -1) {
+                    best[id] = (cosine, row["chunkText"] ?? "")
+                }
+            }
+        }
+        guard let top = best.values.map(\.cosine).max() else { return [] }
+        // 自适应门槛：BERT 均值池化余弦基线偏高，用相对门槛过滤噪声；
+        // 绝对下限 0.35 防无关内容硬凑。阈值待真机用真实资料校准。
+        let threshold = max(0.35, top - 0.30)
+        return best
+            .filter { $0.value.cosine >= threshold }
+            .sorted { $0.value.cosine > $1.value.cosine }
+            .prefix(40)
+            .map { entry in
+                VectorHit(
+                    id: entry.key,
+                    cosine: entry.value.cosine,
+                    normalized: max(0, min(1, (entry.value.cosine - 0.25) / 0.65)),
+                    chunkText: entry.value.chunk)
+            }
+    }
+
+    private static func buildResult(id: String, chunkText: String, database: AppDatabase) -> SemanticResult? {
+        guard let writer = database.dbWriter else { return nil }
+        if id.hasPrefix("page-") {
+            let pageId = String(id.dropFirst("page-".count))
+            return try? writer.read { db -> SemanticResult? in
+                guard let page = try MaterialPage.fetchOne(db, key: pageId),
+                      let material = try Material.fetchOne(db, key: page.materialId)
+                else { return nil }
+                return SemanticResult(
+                    id: id, kind: .materialPage, material: material, page: page,
+                    mistake: nil,
+                    title: "《\(material.title)》第\(page.pageIndex + 1)页",
+                    snippet: snippetFromChunk(chunkText), score: 0,
+                    subject: material.subject, matchedTerms: [])
+            } ?? nil
+        }
+        if id.hasPrefix("mistake-") {
+            let mistakeId = String(id.dropFirst("mistake-".count))
+            return try? writer.read { db -> SemanticResult? in
+                guard let mistake = try Mistake.fetchOne(db, key: mistakeId) else { return nil }
+                let primary = mistake.questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = clamped(primary.isEmpty ? mistake.questionLatex : primary, limit: 120)
+                return SemanticResult(
+                    id: id, kind: .mistake, material: nil, page: nil,
+                    mistake: mistake,
+                    title: title.isEmpty ? "错题 · \(mistake.subject.rawValue)" : title,
+                    snippet: snippetFromChunk(chunkText), score: 0,
+                    subject: mistake.subject, matchedTerms: [])
+            } ?? nil
+        }
+        return nil
+    }
+
+    private static func snippetFromChunk(_ chunk: String) -> String {
+        var text = chunk.replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.count > 110 {
+            text = String(text.prefix(110)) + "…"
+        }
+        return text
+    }
+
 }

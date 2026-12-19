@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 8
+    static let schemaVersion = 9
 
     init() {
         do {
@@ -425,6 +425,28 @@ final class AppDatabase: ObservableObject {
                                      estimated.reps, estimated.lapses, estimated.scheduledDays,
                                      row["id"] as String? ?? ""])
             }
+        }
+
+        migrator.registerMigration("v9") { db in
+            // 端侧语义检索：资料页/错题分块向量（BLOB Float 数组，L2 归一化）。
+            // 纯派生数据，不进备份；旧备份导入后清空并后台重建。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份 study.sqlite（含 WAL）。
+            try db.create(table: "embedding_chunks") { t in
+                t.column("id", .text).primaryKey()
+                t.column("sourceKind", .text).notNull()
+                t.column("sourceId", .text).notNull()
+                t.column("chunkIndex", .integer).notNull().defaults(to: 0)
+                t.column("chunkText", .text).notNull().defaults(to: "")
+                t.column("textHash", .text).notNull().defaults(to: "")
+                t.column("modelId", .text).notNull().defaults(to: "")
+                t.column("dimension", .integer).notNull().defaults(to: 0)
+                t.column("vector", .blob).notNull()
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(index: "idx_embedding_chunks_source",
+                          on: "embedding_chunks", columns: ["sourceKind", "sourceId"])
+            try db.create(index: "idx_embedding_chunks_model",
+                          on: "embedding_chunks", columns: ["modelId"])
         }
 
         try migrator.migrate(pool)

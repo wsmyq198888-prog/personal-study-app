@@ -6,25 +6,30 @@ struct SemanticSearchView: View {
     @EnvironmentObject private var database: AppDatabase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var indexer = EmbeddingIndexer.shared
 
     enum SearchMode: String, CaseIterable, Identifiable {
+        case onDevice
+        case cloud
         case keyword
-        case semantic
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
+            case .onDevice: return "端侧语义"
+            case .cloud: return "云端扩展"
             case .keyword: return "关键词"
-            case .semantic: return "语义·AI扩展"
             }
         }
     }
 
-    @State private var mode: SearchMode = .semantic
+    // 默认端侧语义（离线）：无 Key 也能用；云端扩展为可选增强
+    @State private var mode: SearchMode = .onDevice
     @State private var query: String = ""
     @State private var results: [SemanticResult] = []
     @State private var expandedTerms: [String] = []
+    @State private var backendNote: String = ""
     @State private var isSearching: Bool = false
     @State private var hasSearched: Bool = false
     @State private var showSettings: Bool = false
@@ -58,18 +63,25 @@ struct SemanticSearchView: View {
             }
             .alert("先配置 AI 接口", isPresented: $showNotConfiguredAlert) {
                 Button("去设置配置") { showSettings = true }
-                Button("改用关键词搜索") {
-                    mode = .keyword
-                    performSearch(using: .keyword)
+                Button("改用端侧语义（离线）") {
+                    mode = .onDevice
+                    performSearch(using: .onDevice)
                 }
                 Button("取消", role: .cancel) { }
             } message: {
-                Text("语义模式需要 B.AI 接口。关键词模式完全在本地运行，不需要密钥。")
+                Text("云端扩展需要 B.AI 接口并会产生少量费用。端侧语义完全在本机运行，不需要密钥、不联网。")
             }
             .alert("出错了", isPresented: $showErrorAlert) {
                 Button("知道了", role: .cancel) { }
             } message: {
                 Text(errorMessage)
+            }
+            .onAppear {
+                // 打开检索页时对账增量索引（只算新增/改动分块，后台低优先级）
+                indexer.schedule(database: database, delaySeconds: 0)
+            }
+            .onChange(of: database.dataVersion) { _, _ in
+                indexer.schedule(database: database)
             }
             .onDisappear {
                 searchTask?.cancel()
@@ -90,6 +102,7 @@ struct SemanticSearchView: View {
             .pickerStyle(.segmented)
             .onChange(of: mode) { _, _ in
                 expandedTerms = []
+                backendNote = ""
             }
 
             GlassCard(radius: 14, padding: 10, level: .thin) {
@@ -126,19 +139,19 @@ struct SemanticSearchView: View {
                 }
             }
 
-            if mode == .semantic {
-                Text("B.AI 无向量接口，语义模式用轻量模型扩展同义词与相关知识点再本地重排；相同查询走缓存不重复扣费。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text(modeExplanation)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            indexStatus
 
             if isSearching {
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("正在扩展查询并检索…")
+                    Text(mode == .cloud ? "正在扩展查询并检索…" : "正在本机检索…")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
@@ -166,6 +179,65 @@ struct SemanticSearchView: View {
                     .padding(.vertical, 2)
                 }
             }
+
+            if !backendNote.isEmpty && !isSearching {
+                Text(backendNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var modeExplanation: String {
+        switch mode {
+        case .onDevice:
+            return "端侧语义（离线）：系统中文模型在本机理解「意思相近」，与全文关键词融合排序；不联网、不需要密钥。中文效果因资料而异，不保证每次都比关键词准。"
+        case .cloud:
+            return "云端扩展：轻量模型先扩展同义词与相关知识点（需 B.AI 密钥、少量费用，相同查询走缓存），再与端侧语义+全文融合排序。"
+        case .keyword:
+            return "关键词：只做本地全文匹配（FTS5），不理解意思相近，适合找确切词句和公式名。"
+        }
+    }
+
+    @ViewBuilder
+    private var indexStatus: some View {
+        if indexer.isIndexing {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(indexer.progressTotal > 0
+                         ? "建立语义索引 \(indexer.progressDone)/\(indexer.progressTotal)（本机进行，可先用关键词结果）"
+                         : indexer.statusText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("取消") { indexer.cancel() }
+                        .font(.caption2)
+                }
+                if indexer.progressTotal > 0 {
+                    ProgressView(value: Double(indexer.progressDone),
+                                 total: Double(max(1, indexer.progressTotal)))
+                        .progressViewStyle(.linear)
+                }
+            }
+            .padding(.horizontal, 4)
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "internaldrive")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(indexer.statusText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                Button("重建索引") { indexer.startNow(database: database) }
+                    .font(.caption2)
+            }
+            .padding(.horizontal, 4)
         }
     }
 
@@ -180,7 +252,7 @@ struct SemanticSearchView: View {
                         EmptyStateView(
                             icon: "magnifyingglass",
                             title: "没有找到相关内容",
-                            message: "换个关键词，或切换到其他模式再试一次。"
+                            message: "换个说法再试，或切换到其他模式。"
                         )
                         .padding(.top, 40)
                     } else if !isSearching {
@@ -208,11 +280,13 @@ struct SemanticSearchView: View {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 34))
                 .foregroundStyle(.secondary)
-            Text("输入关键词开始检索")
+            Text("输入关键词或一句话开始检索")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            Text(mode == .semantic
-                 ? "语义模式会先用轻量模型扩展同义词与相关知识点，再在本地全文重排。"
+            Text(mode == .onDevice
+                 ? "例如搜「为什么导数能求单调性」，意思相近的资料页和错题也会被找出来。"
+                 : mode == .cloud
+                 ? "云端扩展会先补同义词与相关知识点，再融合排序。"
                  : "关键词模式在本地全文匹配，不依赖 AI 接口。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -235,7 +309,7 @@ struct SemanticSearchView: View {
 
                     Spacer(minLength: 4)
 
-                    Text(percentText(result.score))
+                    Text("相关度 \(percentText(result.score))")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
@@ -259,11 +333,18 @@ struct SemanticSearchView: View {
                         .multilineTextAlignment(.leading)
                 }
 
-                if !result.matchedTerms.isEmpty {
-                    Text("命中：" + result.matchedTerms.joined(separator: " · "))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                HStack(spacing: 6) {
+                    if !result.relevanceNote.isEmpty {
+                        Text(result.relevanceNote)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AppTheme.accent(colorScheme))
+                    }
+                    if !result.matchedTerms.isEmpty {
+                        Text("命中：" + result.matchedTerms.joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -311,6 +392,7 @@ struct SemanticSearchView: View {
         searchTask?.cancel()
         searchTask = nil
         isSearching = false
+        backendNote = ""
 
         switch searchMode {
         case .keyword:
@@ -319,7 +401,25 @@ struct SemanticSearchView: View {
             hasSearched = true
             isSearching = false
 
-        case .semantic:
+        case .onDevice:
+            expandedTerms = []
+            results = []
+            hasSearched = false
+            isSearching = true
+            // 检索前顺手对账索引（后台，不阻塞本次结果）
+            indexer.schedule(database: database, delaySeconds: 0)
+
+            searchTask = Task { @MainActor in
+                let outcome = await SemanticSearchService.hybridSearch(
+                    query: trimmed, terms: [trimmed], database: database)
+                guard !Task.isCancelled else { return }
+                results = outcome.results
+                backendNote = outcome.backendNote
+                hasSearched = true
+                isSearching = false
+            }
+
+        case .cloud:
             let config = AIConfig.load()
             guard config.isConfigured else {
                 showNotConfiguredAlert = true
@@ -339,17 +439,13 @@ struct SemanticSearchView: View {
                         database: database
                     )
                     guard !Task.isCancelled else { return }
-
                     expandedTerms = terms
 
-                    let found = SemanticSearchService.search(
-                        query: trimmed,
-                        terms: terms,
-                        database: database
-                    )
+                    let outcome = await SemanticSearchService.hybridSearch(
+                        query: trimmed, terms: terms, database: database)
                     guard !Task.isCancelled else { return }
-
-                    results = found
+                    results = outcome.results
+                    backendNote = "云端扩展词已参与排序。" + outcome.backendNote
                     hasSearched = true
                     isSearching = false
                 } catch {
