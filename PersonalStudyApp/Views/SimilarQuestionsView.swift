@@ -390,7 +390,7 @@ struct SimilarQuestionsView: View {
         HStack(spacing: 4) {
             Image(systemName: verified ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                 .font(.caption2)
-            Text(verified ? "已独立验算一致" : "未经验证，答案仅供参考")
+            Text(verified ? "已独立验算一致" : "未验证·待审核，保存后不进正式复习")
                 .font(.caption2.weight(.semibold))
         }
         .padding(.horizontal, 8)
@@ -584,7 +584,22 @@ struct SimilarQuestionsView: View {
             return
         }
 
-        questions = Array(parsed.prefix(requestedCount))
+        // S08：与原题仅格式不同/批内重复的变式直接剔除，不冒充新题
+        let originalKey = VariantAnswerCheck.normalizedQuestion(mistake.questionText)
+        var seenKeys: Set<String> = originalKey.isEmpty ? [] : [originalKey]
+        let deduped = parsed.filter { item in
+            let key = VariantAnswerCheck.normalizedQuestion(item.question)
+            guard !key.isEmpty, !seenKeys.contains(key) else { return false }
+            seenKeys.insert(key)
+            return true
+        }
+        guard !deduped.isEmpty else {
+            errorMessage = "生成的题和原题太像，已剔除，请点「重新生成」再试一次"
+            progressText = ""
+            isGenerating = false
+            return
+        }
+        questions = Array(deduped.prefix(requestedCount))
         for idx in questions.indices {
             questions[idx].verified = false
         }
@@ -682,10 +697,13 @@ struct SimilarQuestionsView: View {
         }
 
         if Task.isCancelled { return nil }
-        guard let parsed = Self.parseGeneratedQuestions(from: fullText), let first = parsed.first else {
-            return nil
+        guard let parsed = Self.parseGeneratedQuestions(from: fullText) else { return nil }
+        let avoidKey = VariantAnswerCheck.normalizedQuestion(avoid.question)
+        let originalKey = VariantAnswerCheck.normalizedQuestion(mistake.questionText)
+        return parsed.first {
+            let key = VariantAnswerCheck.normalizedQuestion($0.question)
+            return !key.isEmpty && key != avoidKey && key != originalKey
         }
-        return first
     }
 
     // MARK: - Verification
@@ -761,7 +779,12 @@ struct SimilarQuestionsView: View {
         }
 
         newMistake.intervalDays = 1
-        newMistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        // S08：关联母题；未验证变式待审核，不进正式复习（确认后放行今天入队）
+        newMistake.parentMistakeId = mistake.id
+        newMistake.variantState = item.verified ? "已验证" : "未验证"
+        newMistake.nextReviewDate = item.verified
+            ? Calendar.current.startOfDay(for: Date())
+            : (Calendar.current.date(byAdding: .day, value: 30, to: Date()) ?? Date())
         newMistake.wrongCount = (rating == .wrong) ? 1 : 0
         // 阶段2：变式题 AI 生成默认待核验（独立做对转已确认），继承原题考点
         newMistake.questionType = mistake.questionType
@@ -770,8 +793,11 @@ struct SimilarQuestionsView: View {
         newMistake.secondaryNodeIdsJSON = mistake.secondaryNodeIdsJSON
         newMistake.classifyState = mistake.classifyState
         newMistake.pitfallsText = mistake.pitfallsText
-        newMistake.verifyStatus = rating == .independent
+        // 未验证变式即使自评独立做对也保持待核验，不冒充已验证
+        newMistake.verifyStatus = (item.verified && rating == .independent)
             ? VerifyStatus.confirmed.rawValue : VerifyStatus.pending.rawValue
+        newMistake.classifyConfidence = mistake.classifyConfidence
+        newMistake.errorReasonState = mistake.errorReasonState
 
         do {
             try database.saveMistake(newMistake)
@@ -844,25 +870,7 @@ struct SimilarQuestionsView: View {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func normalizeAnswer(_ text: String) -> String {
-        var result = text
-        let removals = ["$", " ", "\n", "\t", "　", "，", "。", "、", "；", "：", "！", "？",
-                        ",", ".", ";", ":", "!", "?", "\"", "'", "“", "”", "‘", "’",
-                        "（", "）", "(", ")", "【", "】", "[", "]", "《", "》", "<", ">"]
-        for token in removals {
-            result = result.replacingOccurrences(of: token, with: "")
-        }
-        return result.lowercased()
-    }
-
     private static func answersMatch(_ lhs: String, _ rhs: String) -> Bool {
-        let a = normalizeAnswer(lhs)
-        let b = normalizeAnswer(rhs)
-        if a.isEmpty || b.isEmpty { return false }
-        if a == b { return true }
-        if a.count >= 1 && b.count >= 1 && (a.contains(b) || b.contains(a)) {
-            return true
-        }
-        return false
+        VariantAnswerCheck.answersMatch(lhs, rhs)
     }
 }

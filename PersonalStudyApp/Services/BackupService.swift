@@ -864,6 +864,8 @@ enum BackupService {
             try db.execute(sql: "DELETE FROM embedding_chunks")
             // 任务队列指向旧数据：导入后清空，防止打开 App 时对不存在的资料/错题误续跑
             try db.execute(sql: "DELETE FROM agent_tasks")
+            // S20 逐页建库状态是派生数据：导入后清空，防误跳页/假完成
+            try db.execute(sql: "DELETE FROM bank_page_states")
             // 撤销日志指向旧数据：导入后清空，防止撤销到不存在的记录
             try db.execute(sql: "DELETE FROM agent_actions")
             // S01 新表：与备份严格一致，旧备份无此数据时清空（不与恢复后数据混杂）

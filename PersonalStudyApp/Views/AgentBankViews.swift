@@ -26,7 +26,10 @@ struct AgentBankView: View {
     @State private var showPractice = false
     @State private var unbuiltCount = 0
     @State private var verifyFilter: VerifyStatus? = nil
+    @State private var sourceFilter: QuestionSourceKind? = nil
+    @State private var explanationCounts: (done: Int, pending: Int) = (0, 0)
     @State private var pendingCounts: (mistakes: Int, bank: Int, knowledge: Int, unmatched: Int) = (0, 0, 0, 0)
+    @State private var remainingSummaries: [(materialId: String, title: String, remaining: Int, detail: String)] = []
 
     enum Segment: String, CaseIterable {
         case questions = "题库"
@@ -42,6 +45,7 @@ struct AgentBankView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         header
                         subjectChips
+                        if segment == .questions { sourceChips }
                         verifyChips
                         searchField
 
@@ -51,6 +55,10 @@ struct AgentBankView: View {
                                     jobCard(job)
                                 }
                             }
+                        }
+
+                        if !remainingSummaries.isEmpty {
+                            remainingPagesCard
                         }
 
                         Picker("", selection: $segment) {
@@ -130,6 +138,8 @@ struct AgentBankView: View {
                     statBadge("到期", stats.due)
                     statBadge("待核验", pendingCounts.bank + pendingCounts.knowledge)
                     statBadge("待归类", pendingCounts.unmatched)
+                    statBadge("详解完成", explanationCounts.done)
+                    statBadge("详解待生成", explanationCounts.pending)
                 }
                 if pendingCounts.bank + pendingCounts.knowledge > 0 {
                     Text("AI 入库内容默认待核验，确认前不算进掌握度；点下面「待核验」逐条确认或校正。")
@@ -274,6 +284,36 @@ struct AgentBankView: View {
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
+    /// S20/S21 失败/待处理页清单（重启后仍可见），一键只处理剩余页
+    private var remainingPagesCard: some View {
+        GlassCard(radius: 18, padding: 14, level: .regular) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("还有没处理完的页", systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.orange)
+                ForEach(remainingSummaries, id: \.materialId) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("《\(item.title)》剩余 \(item.remaining) 页")
+                                .font(.caption.weight(.semibold)).lineLimit(1)
+                            Spacer(minLength: 8)
+                            Button("处理剩余\(item.remaining)页") {
+                                bankCenter.enqueueBuildMaterial(database: database, materialId: item.materialId)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        }
+                        Text(item.detail)
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Text("已完成的页不会重复处理，也不会重复入库。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private func jobCard(_ job: AgentJob) -> some View {
         GlassCard(radius: 18, padding: 14, level: .regular) {
             VStack(alignment: .leading, spacing: 8) {
@@ -287,10 +327,22 @@ struct AgentBankView: View {
                     Spacer()
 
                     if job.isRunning {
+                        Button("暂停") {
+                            bankCenter.pauseJob(job.id, database: database)
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
                         Button("取消") {
                             bankCenter.cancelJob(job.id, database: database)
                         }
                         .font(.caption)
+                        .buttonStyle(.borderless)
+                    }
+                    if bankCenter.pausedJobIds.contains(job.id) && !job.isRunning {
+                        Button("继续") {
+                            bankCenter.retryJob(database: database, job: job)
+                        }
+                        .font(.caption.weight(.semibold))
                         .buttonStyle(.borderless)
                     }
                     if job.isFailed {
@@ -329,7 +381,7 @@ struct AgentBankView: View {
                 )
             } else {
                 LazyVStack(spacing: 10) {
-                    ForEach(questions, id: \.id) { question in
+                    ForEach(filteredQuestions, id: \.id) { question in
                         NavigationLink {
                             BankQuestionDetailView(question: question)
                         } label: {
@@ -351,6 +403,24 @@ struct AgentBankView: View {
             } else {
                 knowledgeList
             }
+        }
+    }
+
+    /// S24 四类来源筛选（旧数据 material 归教辅题）
+    private var filteredQuestions: [BankQuestion] {
+        guard let sourceFilter else { return questions }
+        return questions.filter { QuestionSourceKind.normalized($0.sourceKind) == sourceFilter }
+    }
+
+    private var sourceChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                subjectChip("全部来源", selected: sourceFilter == nil) { sourceFilter = nil }
+                ForEach(QuestionSourceKind.allCases, id: \.self) { kind in
+                    subjectChip(kind.label, selected: sourceFilter == kind) { sourceFilter = kind }
+                }
+            }
+            .padding(.horizontal, 1)
         }
     }
 
@@ -399,6 +469,14 @@ struct AgentBankView: View {
                         )
 
                     VerifyBadge(status: question.verifyStatusEnum)
+                    Text(QuestionSourceKind.normalized(question.sourceKind).label)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if ExplanationCore.state(explanation: question.explanationText, answer: question.correctAnswer) == .pending {
+                        Text("详解待生成")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
                     if !question.questionType.isEmpty {
                         Text(question.questionType)
                             .font(.caption2)
@@ -484,7 +562,7 @@ struct AgentBankView: View {
             return "来源：错题"
         }
         if !question.sourceMaterialTitle.isEmpty {
-            return "来源：\(question.sourceMaterialTitle) 第\(question.sourcePageIndex)页"
+            return "来源：\(question.sourceMaterialTitle) 第\(question.sourcePageIndex + 1)页"
         }
         return "来源：教辅"
     }
@@ -526,6 +604,8 @@ struct AgentBankView: View {
         stats = bankCenter.bankStats(database: database)
         unbuiltCount = bankCenter.unbuiltMaterialCount(database: database)
         pendingCounts = KnowledgeTree.pendingCounts(database: database)
+        remainingSummaries = bankCenter.remainingPageSummaries(database: database)
+        explanationCounts = bankCenter.explanationStats(database: database)
     }
 }
 
@@ -1611,5 +1691,96 @@ private extension Array {
         return stride(from: 0, to: count, by: size).map {
             Array(self[$0..<Swift.min($0 + size, count)])
         }
+    }
+}
+
+
+/// S23 逐页知识地图：每页状态全覆盖，点击知识点行回到对应页（页码展示）。
+struct PageMapView: View {
+    let materialId: String
+    let materialTitle: String
+    @EnvironmentObject private var database: AppDatabase
+    @State private var records: [AgentPageIndex] = []
+    @State private var pageCount = 0
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(coverageText)
+                    .font(.subheadline.weight(.semibold))
+                if records.isEmpty {
+                    Text("这份资料还没整理出逐页知识地图。导入后 Agent 整理完成会自动生成；也可以回资料页重新整理。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(records, id: \.id) { record in
+                    GlassCard(radius: 14, padding: 12, level: .thin) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text("第\(record.pageIndex + 1)页")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(statusLabel(record.mapStatus))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(statusColor(record.mapStatus))
+                                Spacer()
+                            }
+                            if record.knowledgePoints.isEmpty {
+                                Text(record.mapStatus == PageMapStatus.missing.rawValue
+                                     ? "这一页还没处理，重新整理资料后会补上。"
+                                     : "无学习知识点（目录/版权页等）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(record.knowledgePoints, id: \.self) { point in
+                                    Text("· \(point)（第\(record.pageIndex + 1)页）")
+                                        .font(.caption)
+                                }
+                            }
+                            if !record.summary.isEmpty {
+                                Text(record.summary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .navigationTitle("逐页知识地图")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { reload() }
+    }
+
+    private var coverageText: String {
+        let kept = records.filter { !$0.mapStatus.isEmpty }.map {
+            PageMapKept(pageIndex: $0.pageIndex, knowledgePoints: $0.knowledgePoints,
+                        summary: $0.summary, examples: $0.examplesText,
+                        status: PageMapStatus(rawValue: $0.mapStatus) ?? .missing)
+        }
+        let indexes = pageCount > 0 ? Array(0..<pageCount) : records.map(\.pageIndex)
+        return materialTitle + " · " + PageMapCore.coverageText(validIndexes: indexes, kept: kept)
+    }
+
+    private func statusLabel(_ raw: String) -> String {
+        switch PageMapStatus(rawValue: raw) {
+        case .done: return "有知识点"
+        case .empty: return "无知识点"
+        case .missing: return "未处理"
+        case nil: return "旧数据未标注"
+        }
+    }
+
+    private func statusColor(_ raw: String) -> Color {
+        switch PageMapStatus(rawValue: raw) {
+        case .done: return .green
+        case .empty: return .secondary
+        case .missing, nil: return .orange
+        }
+    }
+
+    private func reload() {
+        pageCount = database.fetchPages(materialId: materialId).count
+        records = database.fetchPageMap(materialId: materialId)
     }
 }

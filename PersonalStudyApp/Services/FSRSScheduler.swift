@@ -99,12 +99,31 @@ enum FSRSScheduler {
 
     /// 按一次自评计算新状态；失败时返回 nil，调用方走兜底间隔，绝不丢复习记录。
     static func apply(result: ReviewResult, to current: State, now: Date = Date()) -> State? {
-        do {
-            let item = try makeFSRS().next(card: card(from: current), now: now, grade: rating(for: result))
-            return state(from: item.card, now: now)
-        } catch {
+        let currentCard = card(from: current)
+        guard let item = try? makeFSRS().next(card: currentCard, now: now, grade: rating(for: result)) else {
             return nil
         }
+        var chosen = state(from: item.card, now: now)
+        // S05 单调性硬保证：不会 <= 模糊 <= 会（下次到期日）。
+        // FSRS 本应单调，这里做钳制兜底，防参数/库版本变化时排反；
+        // 上限计算失败忽略之，不让本次评分失败。
+        func boundDue(for bound: ReviewResult) -> Date? {
+            guard let boundItem = try? makeFSRS().next(card: currentCard, now: now, grade: rating(for: bound)) else {
+                return nil
+            }
+            return state(from: boundItem.card, now: now).due
+        }
+        var upperBound: Date?
+        if result != .independent {
+            upperBound = boundDue(for: .independent)
+        }
+        if result == .wrong, let hintedDue = boundDue(for: .hinted) {
+            upperBound = upperBound.map { min($0, hintedDue) } ?? hintedDue
+        }
+        if let upperBound, chosen.due > upperBound {
+            chosen.due = upperBound
+        }
+        return chosen
     }
 
     /// 三档按钮各自的下次间隔预览文案，如「明天」「约 3 天后」「约 2 周后」。
@@ -112,11 +131,22 @@ enum FSRSScheduler {
         guard let preview = try? makeFSRS().repeat(card: card(from: current), now: now) else {
             return [:]
         }
-        var labels: [ReviewResult: String] = [:]
+        var days: [ReviewResult: Int] = [:]
         for result in ReviewResult.allCases {
             guard let item = preview[rating(for: result)] else { continue }
             let next = state(from: item.card, now: now)
-            labels[result] = intervalLabel(days: daysUntil(next.due, from: now))
+            days[result] = daysUntil(next.due, from: now)
+        }
+        // S05 预览与实际排期同钳制：不会 <= 模糊 <= 会，按钮文案不骗人
+        if let independent = days[.independent], let hinted = days[.hinted] {
+            days[.hinted] = min(hinted, independent)
+        }
+        if let hinted = days[.hinted], let wrong = days[.wrong] {
+            days[.wrong] = min(wrong, hinted)
+        }
+        var labels: [ReviewResult: String] = [:]
+        for (result, dayCount) in days {
+            labels[result] = intervalLabel(days: dayCount)
         }
         return labels
     }

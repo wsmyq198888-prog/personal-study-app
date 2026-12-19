@@ -208,6 +208,11 @@ struct AIConfig {
     var streaming: Bool
     var autoRouting: Bool = true
     var monthlyBudgetCredits: Int = 0
+    // S14-S16：视觉模型槽（空=用主模型）与单次/每日/整本书预算（0=不限）
+    var visionModel: String = ""
+    var perRequestBudgetCredits: Int = 0
+    var dailyBudgetCredits: Int = 0
+    var bookBudgetCredits: Int = 0
     // 阶段3：当前线路（多接口地址按优先级，熔断自动切备用）
     var endpointId: String = ""
     var endpointName: String = ""
@@ -217,7 +222,13 @@ struct AIConfig {
         // 多线路：优先第一条健康且有密钥的线路；主线路熔断时自动用备用，
         // 熔断恢复后下一次 load 自动切回主线路。旧单地址/单密钥在此迁移。
         let endpoints = AIEndpointStore.loadEndpoints()
-        let active = endpoints.first(where: {
+        // S14 手动切换：指定线路健康且有密钥时优先用它，熔断时仍自动切备用
+        let preferredId = defaults.string(forKey: AISettingsKeys.preferredEndpointId) ?? ""
+        let preferred = endpoints.first(where: {
+            $0.id == preferredId && AIService.isEndpointHealthy(id: $0.id) &&
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })
+        let active = preferred ?? endpoints.first(where: {
             AIService.isEndpointHealthy(id: $0.id) &&
             !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) ?? endpoints.first(where: {
@@ -236,6 +247,8 @@ struct AIConfig {
         let streaming = defaults.object(forKey: AISettingsKeys.streaming) as? Bool ?? true
         let autoRouting = defaults.object(forKey: AISettingsKeys.autoRouting) as? Bool ?? true
         let monthlyBudget = defaults.integer(forKey: AISettingsKeys.monthlyBudgetCredits)
+        let visionModel = (defaults.string(forKey: AISettingsKeys.visionModelName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return AIConfig(
             baseURL: baseURL,
             apiKey: apiKey,
@@ -245,6 +258,10 @@ struct AIConfig {
             streaming: streaming,
             autoRouting: autoRouting,
             monthlyBudgetCredits: monthlyBudget,
+            visionModel: visionModel,
+            perRequestBudgetCredits: defaults.integer(forKey: AISettingsKeys.perRequestBudgetCredits),
+            dailyBudgetCredits: defaults.integer(forKey: AISettingsKeys.dailyBudgetCredits),
+            bookBudgetCredits: defaults.integer(forKey: AISettingsKeys.bookBudgetCredits),
             endpointId: active?.id ?? "",
             endpointName: active?.name ?? ""
         )
@@ -274,6 +291,8 @@ struct AIUsageInfo: Equatable {
     /// 供应商提示缓存命中 token（B.AI usage.prompt_tokens_details.cached_tokens，
     /// 2026-12-19 实测透传：相同前缀第二轮 5654/5658 命中）
     var cachedTokens: Int = 0
+    /// 供应商是否返回了缓存用量字段（false 时界面显示无法确认，不伪造节省）
+    var cachedKnown: Bool = false
     /// 实际回答的模型（自动路由/降级后可能与设置的主模型不同）
     var modelName: String = ""
 }
@@ -290,6 +309,8 @@ enum AIError: LocalizedError {
     case network(String)
     case emptyResponse
     case budgetExceeded(spent: Int, budget: Int)
+    case budgetBlocked(reason: String)
+    case visionUnsupported(model: String)
     case circuitOpen
 
     var errorDescription: String? {
@@ -306,6 +327,10 @@ enum AIError: LocalizedError {
             return "AI 返回内容为空"
         case .budgetExceeded(let spent, let budget):
             return "本月 AI 预算已用完（估算已花 \(spent) / 预算 \(budget) 积分）。可在设置里调高月预算，或等下月再用。"
+        case .budgetBlocked(let reason):
+            return "预算拦截：\(reason)。可在设置里调整预算上限。"
+        case .visionUnsupported(let model):
+            return "模型 \(model) 不能看图，已拦下图片任务。请在设置里把视觉模型或主模型换成支持看图的模型。"
         case .circuitOpen:
             return "AI 接口连续失败，已暂停一分钟防烧额度。请检查网络和密钥，稍后再试。"
         }
@@ -563,8 +588,17 @@ enum AIService {
         messages: [AIChatMessage],
         forceStrong: Bool
     ) -> AIConfig {
+        if messages.contains(where: { $0.imageData != nil }) {
+            // S14：带图任务走视觉模型槽（设了才用），纯文本模型不接图片
+            let vision = config.visionModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !vision.isEmpty && AIModelCapability.canReceiveImage(model: vision) {
+                var c = config
+                c.model = vision
+                return c
+            }
+            return config
+        }
         guard config.autoRouting, !forceStrong else { return config }
-        if messages.contains(where: { $0.imageData != nil }) { return config }
         let simplePurposes = ["semantic-expansion", "网课推荐"]
         if simplePurposes.contains(purpose)
             || purpose.contains("tag") || purpose.contains("title")
@@ -598,6 +632,18 @@ enum AIService {
             + Double(cached) * preset.inputPrice * 0.1
             + Double(usage.completionTokens) * preset.outputPrice
         return Int(cost.rounded())
+    }
+
+    /// S16 单次费用预估：输入按字符粗估 token（图片按 1200 token/张），
+    /// 输出按 maxTokens 上限。价格表外模型返回 nil（不瞎估，预算闸只看已花）。
+    static func estimatedRequestCredits(model: String, messages: [AIChatMessage], maxTokens: Int) -> Int? {
+        var prompt = 0
+        for message in messages {
+            prompt += max(1, message.text.count * 2 / 3)
+            if message.imageData != nil { prompt += 1200 }
+        }
+        let usage = AIUsageInfo(promptTokens: prompt, completionTokens: maxTokens, estimated: true)
+        return estimatedCostCredits(model: model, usage: usage)
     }
 
     // 请求去重：相同请求进行中时，后来者等它完成直接复用结果，不重复计费
@@ -662,6 +708,13 @@ enum AIService {
     /// 界面明示当前线路：第一条健康且有密钥的线路；全熔断时明说。
     static func currentRouteLabel() -> String {
         let endpoints = AIEndpointStore.loadEndpoints()
+        let preferredId = UserDefaults.standard.string(forKey: AISettingsKeys.preferredEndpointId) ?? ""
+        if let preferred = endpoints.first(where: {
+            $0.id == preferredId && isEndpointHealthy(id: $0.id) &&
+            !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return "当前线路：\(preferred.displayLabel)（手动指定）"
+        }
         if let active = endpoints.first(where: {
             isEndpointHealthy(id: $0.id) &&
             !AIEndpointStore.key(for: $0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -754,7 +807,10 @@ enum AIService {
                             success: true,
                             cacheHit: true,
                             usage: nil,
-                            errorMessage: nil
+                            errorMessage: nil,
+                            contextId: contextId,
+                            costState: "缓存命中",
+                            endpointName: config.endpointName
                         )
                         continuation.yield(.delta(hit.responseText))
                         continuation.yield(.finished(usage: nil, cached: true))
@@ -813,11 +869,33 @@ enum AIService {
                         throw AIError.circuitOpen
                     }
 
-                    // ④ 预算闸门：本月估算花费达到预算就停，中文说清
-                    if config.monthlyBudgetCredits > 0 {
-                        let spent = database.aiCostThisMonthCredits()
-                        if spent >= config.monthlyBudgetCredits {
-                            throw AIError.budgetExceeded(spent: spent, budget: config.monthlyBudgetCredits)
+                    // S14 视觉守卫：已知纯文本模型不收到图片任务
+                    if messages.contains(where: { $0.imageData != nil })
+                        && !AIModelCapability.canReceiveImage(model: routed.model) {
+                        throw AIError.visionUnsupported(model: routed.model)
+                    }
+
+                    // ④ S16 四级预算闸：单次预估/每日/每月/整本书（contextId 分组）
+                    let policy = AIBudgetPolicy(
+                        perRequestCredits: config.perRequestBudgetCredits,
+                        dailyCredits: config.dailyBudgetCredits,
+                        monthlyCredits: config.monthlyBudgetCredits,
+                        bookCredits: config.bookBudgetCredits
+                    )
+                    if policy.perRequestCredits > 0 || policy.dailyCredits > 0
+                        || policy.monthlyCredits > 0 || policy.bookCredits > 0 {
+                        let estimate = AIService.estimatedRequestCredits(
+                            model: routed.model, messages: messages, maxTokens: maxTokens)
+                        let bookSpent = contextId.isEmpty ? -1 : database.aiCostForContext(contextId)
+                        let decision = AIBudgetPolicy.decide(
+                            policy: policy,
+                            estimatedCredits: estimate,
+                            spentToday: database.aiCostTodayCredits(),
+                            spentThisMonth: database.aiCostThisMonthCredits(),
+                            spentThisBook: bookSpent
+                        )
+                        if case .block(let reason) = decision {
+                            throw AIError.budgetBlocked(reason: reason)
                         }
                     }
 
@@ -944,7 +1022,10 @@ enum AIService {
                         success: true,
                         cacheHit: false,
                         usage: finalUsage,
-                        errorMessage: nil
+                        errorMessage: nil,
+                        contextId: contextId,
+                        costState: finalUsage.estimated ? "估算" : "已确认",
+                        endpointName: config.endpointName
                     )
                     if let key = inFlightKey {
                         inFlightLock.lock()
@@ -981,7 +1062,7 @@ enum AIService {
                     var countsTowardCircuit = !bypassCircuit
                     if let aiError = finalError as? AIError {
                         switch aiError {
-                        case .budgetExceeded, .circuitOpen, .notConfigured, .invalidBaseURL:
+                        case .budgetExceeded, .budgetBlocked, .visionUnsupported, .circuitOpen, .notConfigured, .invalidBaseURL:
                             countsTowardCircuit = false
                         default:
                             break
@@ -1003,7 +1084,10 @@ enum AIService {
                         success: false,
                         cacheHit: false,
                         usage: nil,
-                        errorMessage: errorMessage
+                        errorMessage: errorMessage,
+                        contextId: contextId,
+                        costState: countsTowardCircuit ? "待核实" : "未收费",
+                        endpointName: config.endpointName
                     )
                     // S00：AI 请求最终失败进诊断日志（断网/熔断/预算等），强退后仍可查
                     DiagnosticLog.record(database: database,
@@ -1219,11 +1303,13 @@ enum AIService {
             return nil
         }
         // 提示缓存命中：B.AI 在 prompt_tokens_details.cached_tokens 透传（实测确认）
-        var cached = intValue(dict["cached_tokens"]) ?? 0
-        if cached == 0, let details = dict["prompt_tokens_details"] as? [String: Any] {
-            cached = intValue(details["cached_tokens"]) ?? 0
+        var cached = intValue(dict["cached_tokens"])
+        if cached == nil, let details = dict["prompt_tokens_details"] as? [String: Any] {
+            cached = intValue(details["cached_tokens"])
         }
-        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: false, cachedTokens: cached)
+        // S16：字段缺失=无法确认（cachedKnown=false），不伪造节省金额
+        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: false,
+                           cachedTokens: cached ?? 0, cachedKnown: cached != nil)
     }
 
     private static func intValue(_ any: Any?) -> Int? {
@@ -1322,7 +1408,10 @@ extension AppDatabase {
         success: Bool,
         cacheHit: Bool,
         usage: AIUsageInfo?,
-        errorMessage: String?
+        errorMessage: String?,
+        contextId: String = "",
+        costState: String = "",
+        endpointName: String = ""
     ) {
         let log = AIUsageLog(
             modelName: model,
@@ -1333,7 +1422,11 @@ extension AppDatabase {
             completionTokens: usage?.completionTokens,
             errorMessage: errorMessage,
             tokenEstimated: usage?.estimated ?? false,
-            cachedTokens: usage?.cachedTokens ?? 0
+            cachedTokens: usage?.cachedTokens ?? 0,
+            contextId: contextId,
+            costState: costState,
+            endpointName: endpointName,
+            cachedKnown: usage?.cachedKnown ?? false
         )
         try? write { db in try log.insert(db) }
         bumpDataVersion()
@@ -1401,5 +1494,46 @@ extension AppDatabase {
 
     func aiCostThisMonthCredits() -> Int {
         aiMonthCostAndCached().costCredits
+    }
+
+    /// S16 按任意起始时间/上下文分组汇总估算花费（价格表换算，表外模型不计）。
+    private func aiCostCredits(since: Date?, contextId: String?) -> Int {
+        guard let dbWriter = dbWriter else { return 0 }
+        var sql = "SELECT modelName, COALESCE(SUM(promptTokens),0) AS prompt, COALESCE(SUM(completionTokens),0) AS completion, COALESCE(SUM(cachedTokens),0) AS cached FROM \(AIUsageLog.databaseTableName) WHERE cacheHit = 0"
+        var args: [DatabaseValueConvertible] = []
+        if let since { sql += " AND usedAt >= ?"; args.append(since) }
+        if let contextId { sql += " AND contextId = ?"; args.append(contextId) }
+        sql += " GROUP BY modelName"
+        let rows: [Row] = (try? dbWriter.read { db in
+            try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+        }) ?? []
+        var cost = 0
+        for row in rows {
+            let model: String = row["modelName"] ?? ""
+            let usage = AIUsageInfo(
+                promptTokens: Int(row["prompt"] as? Int64 ?? 0),
+                completionTokens: Int(row["completion"] as? Int64 ?? 0),
+                estimated: true,
+                cachedTokens: Int(row["cached"] as? Int64 ?? 0))
+            cost += AIService.estimatedCostCredits(model: model, usage: usage) ?? 0
+        }
+        return cost
+    }
+
+    func aiCostTodayCredits() -> Int {
+        aiCostCredits(since: Calendar.current.startOfDay(for: Date()), contextId: nil)
+    }
+
+    /// 整本书累计（同一 contextId 的全部收费请求）
+    func aiCostForContext(_ contextId: String) -> Int {
+        aiCostCredits(since: nil, contextId: contextId)
+    }
+
+    /// S16 费用账本明细：最近 N 条（模型/用途/时间/输入输出/状态在界面展示）
+    func aiLedgerLogs(limit: Int = 100) -> [AIUsageLog] {
+        guard let dbWriter = dbWriter else { return [] }
+        return (try? dbWriter.read { db in
+            try AIUsageLog.order(Column("usedAt").desc).limit(limit).fetchAll(db)
+        }) ?? []
     }
 }

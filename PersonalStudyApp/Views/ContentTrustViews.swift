@@ -230,8 +230,15 @@ struct ReclassifyPreviewView: View {
 enum ContentTrustActions {
     static func confirmMistake(database: AppDatabase, mistakeId: String) {
         _ = try? database.agentWrite { db in
-            try db.execute(sql: "UPDATE mistakes SET verifyStatus = '已确认', updatedAt = ? WHERE id = ?",
-                           arguments: [Date(), mistakeId])
+            // S08：用户确认未验证变式题后放行进正式复习（从未复习的今天入队）
+            try db.execute(sql: """
+                UPDATE mistakes SET verifyStatus = '已确认',
+                variantState = CASE WHEN variantState = '未验证' THEN '已验证' ELSE variantState END,
+                nextReviewDate = CASE WHEN variantState = '未验证' AND reviewCount = 0
+                                      THEN ? ELSE nextReviewDate END,
+                updatedAt = ? WHERE id = ?
+                """,
+                           arguments: [Calendar.current.startOfDay(for: Date()), Date(), mistakeId])
         }
         database.bumpDataVersion()
     }

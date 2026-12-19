@@ -26,6 +26,13 @@ struct KnowledgePointStat: Identifiable, Equatable {
     let weaknessScore: Double
     // 阶段2：待核验错题单列，不计入掌握度/薄弱分
     var pendingVerifyCount: Int = 0
+    // S10/S12：确认口径计数（掌握率分母）、未验证变式单列、知识卡掌握/到期
+    var confirmedCount: Int = 0
+    var masteredCount: Int = 0
+    var unverifiedVariantCount: Int = 0
+    var cardMasteredCount: Int = 0
+    var cardDueCount: Int = 0
+    var masteryRate: Double { confirmedCount > 0 ? Double(masteredCount) / Double(confirmedCount) : 0 }
 }
 
 private enum KnowledgeSupport {
@@ -177,15 +184,16 @@ private enum KnowledgeSupport {
             let ms = mistakeMap[key] ?? []
             let cs = cardMap[key] ?? []
 
-            // 阶段2：待核验的 AI 内容不污染掌握度与薄弱分，只单列计数
-            let confirmedMs = ms.filter { $0.verifyStatus != VerifyStatus.pending.rawValue }
-            let pendingCount = ms.count - confirmedMs.count
+            // 阶段2/S08：待核验与未验证变式不污染掌握度与薄弱分，只单列计数
+            let unverifiedVariantCount = ms.filter { $0.variantState == "未验证" }.count
+            let confirmedMs = ms.filter { $0.verifyStatus != VerifyStatus.pending.rawValue && $0.variantState != "未验证" }
+            let pendingCount = ms.count - confirmedMs.count - unverifiedVariantCount
             let notMastered = confirmedMs.filter { $0.masteryRaw != MasteryStatus.mastered.rawValue }.count
             let totalWrong = confirmedMs.reduce(0) { $0 + $1.wrongCount }
             let cardCount = cs.count
 
             var lastWrong: Date?
-            for m in ms {
+            for m in confirmedMs {
                 let d = lastWrongByMistake[m.id] ?? m.createdAt
                 if lastWrong == nil || d > lastWrong! {
                     lastWrong = d
@@ -199,17 +207,22 @@ private enum KnowledgeSupport {
 
             var reasonCounts: [String: Int] = [:]
             for m in confirmedMs {
-                reasonCounts[m.errorReasonRaw, default: 0] += 1
+                // S07 自定义错因按展示名计数，不被九类枚举吞掉
+                reasonCounts[m.errorReasonDisplay, default: 0] += 1
             }
-            let topReason = ErrorReason.allCases
-                .map { $0.rawValue }
-                .filter { (reasonCounts[$0] ?? 0) > 0 }
-                .max { (reasonCounts[$0] ?? 0) < (reasonCounts[$1] ?? 0) }
+            let topReason = reasonCounts.max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return lhs.key > rhs.key
+            }?.key
 
-            let score = Double(notMastered) * 3.0
+            // S12：只有已掌握知识卡抵扣薄弱分；薄弱分不为负
+            let cardMastered = cs.filter { $0.masteryRaw == MasteryStatus.mastered.rawValue }.count
+            let tomorrowStart = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now)) ?? now
+            let cardDue = cs.filter { $0.nextReviewDate < tomorrowStart }.count
+            let score = max(0.0, Double(notMastered) * 3.0
                 + Double(totalWrong) * 0.5
                 + (hasRecent ? 2.0 : 0.0)
-                - Double(cardCount) * 0.3
+                - Double(cardMastered) * 0.3)
 
             stats.append(KnowledgePointStat(
                 name: name,
@@ -221,7 +234,12 @@ private enum KnowledgeSupport {
                 lastWrongDate: lastWrong,
                 topErrorReasonRaw: topReason,
                 weaknessScore: score,
-                pendingVerifyCount: pendingCount
+                pendingVerifyCount: pendingCount,
+                confirmedCount: confirmedMs.count,
+                masteredCount: confirmedMs.filter { $0.masteryRaw == MasteryStatus.mastered.rawValue }.count,
+                unverifiedVariantCount: unverifiedVariantCount,
+                cardMasteredCount: cardMastered,
+                cardDueCount: cardDue
             ))
         }
 

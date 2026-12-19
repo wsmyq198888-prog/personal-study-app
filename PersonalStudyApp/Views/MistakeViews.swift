@@ -53,6 +53,7 @@ struct MistakeEditorView: View {
     @State private var correctAnswer: String
     @State private var explanationText: String
     @State private var errorReason: ErrorReason
+    @State private var customErrorReason: String
     @State private var knowledgePointsText: String
     @State private var mastery: MasteryStatus
     @State private var reflection: String
@@ -102,6 +103,7 @@ struct MistakeEditorView: View {
         _correctAnswer = State(initialValue: existing?.correctAnswer ?? "")
         _explanationText = State(initialValue: existing?.explanationText ?? "")
         _errorReason = State(initialValue: existing?.errorReason ?? .concept)
+        _customErrorReason = State(initialValue: existing?.customErrorReason ?? "")
         _knowledgePointsText = State(initialValue: (existing?.knowledgePoints ?? []).joined(separator: "，"))
         _mastery = State(initialValue: existing?.mastery ?? .notMastered)
         _reflection = State(initialValue: existing?.reflection ?? "")
@@ -339,6 +341,9 @@ struct MistakeEditorView: View {
                 ForEach(ErrorReason.allCases, id: \.self) { item in
                     Text(item.rawValue).tag(item)
                 }
+            }
+            if errorReason == .other {
+                TextField("自定义错因（选其他时填）", text: $customErrorReason)
             }
             TextField("知识点（逗号分隔）", text: $knowledgePointsText)
             Picker("掌握状态", selection: $mastery) {
@@ -612,6 +617,10 @@ struct MistakeEditorView: View {
         mistake.explanationText = explanationText
         mistake.errorReason = errorReason
         mistake.errorReasonRaw = errorReason.rawValue
+        mistake.customErrorReason = errorReason == .other
+            ? customErrorReason.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        // S07：用户亲自保存即确认错因，之后 AI 重分析不覆盖
+        mistake.errorReasonState = "已确认"
         mistake.knowledgePoints = parseList(knowledgePointsText)
         mistake.mastery = mastery
         mistake.masteryRaw = mastery.rawValue
@@ -623,14 +632,18 @@ struct MistakeEditorView: View {
         mistake.primaryNodeId = primaryNodeId
         mistake.secondaryNodeIds = secondaryNodeIds.filter { $0 != primaryNodeId }
         mistake.pitfallsText = pitfallsText
-        mistake.classifyState = primaryNodeId.isEmpty ? "待归类" : "已归类"
+        // S06：用户亲自改主考点视为确定（置信度 1、已归类）；没改保留 AI 状态/置信度
+        if primaryNodeId != (existing?.primaryNodeId ?? "") {
+            mistake.classifyState = primaryNodeId.isEmpty ? "待归类" : "已归类"
+            mistake.classifyConfidence = primaryNodeId.isEmpty ? 0 : 1
+        }
         // 阶段2：用户校正已有题 → 记纠偏 + 标已纠错；手动新录入 → 已确认
         var correctionPairs: [(field: String, old: String, new: String)] = []
         if let existing {
             correctionPairs = [
                 ("科目", existing.subjectRaw, mistake.subjectRaw),
                 ("知识点", existing.knowledgePoints.joined(separator: "、"), mistake.knowledgePoints.joined(separator: "、")),
-                ("错因", existing.errorReasonRaw, mistake.errorReasonRaw),
+                ("错因", existing.errorReasonDisplay, mistake.errorReasonDisplay),
                 ("题型", existing.questionType, mistake.questionType),
                 ("难度", "\(existing.difficulty)", "\(mistake.difficulty)"),
                 ("主考点", existing.primaryNodeId, mistake.primaryNodeId),
@@ -653,7 +666,8 @@ struct MistakeEditorView: View {
                 mistake.id = draftMistakeId
                 mistake.createdAt = now
                 mistake.updatedAt = now
-                mistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: now) ?? now
+                // S05 新错题今天入复习计划，今天页立即可见（数据库层 enrolledForToday 同口径兜底）
+                mistake.nextReviewDate = Calendar.current.startOfDay(for: now)
                 mistake.lastReviewDate = nil
                 mistake.intervalDays = 1
                 mistake.consecutiveCorrect = 0
@@ -922,6 +936,14 @@ struct MistakeDetailView: View {
     @State private var zoomImage: UIImage? = nil
     @State private var errorMessage: String? = nil
     @State private var isDeleted = false
+    // S04 单题 AI 标准解析
+    @State private var explanationGenerating = false
+    @State private var explanationStreamingText = ""
+    @State private var explanationError: String? = nil
+    @State private var explanationCostText: String? = nil
+    @State private var showRegenerateConfirm = false
+    @State private var explanationTask: Task<Void, Never>? = nil
+    @State private var explanationGenerationId: UUID? = nil
 
     init(mistakeId: String, initialMistake: Mistake) {
         self.mistakeId = mistakeId
@@ -947,6 +969,7 @@ struct MistakeDetailView: View {
                         mistakeQuestionCard
                         mistakeAgentCards
                         mistakeAnswerCards
+                        mistakeExplanationCard
                         mistakeRedoButton
                         mistakeCardButton
                         mistakeSimilarButton
@@ -1020,6 +1043,13 @@ struct MistakeDetailView: View {
             }
             Button("取消", role: .cancel) { }
         }
+        .confirmationDialog("已经有解析了，重新生成会覆盖现在的解析（包括你手动改过的内容），确定吗？",
+                            isPresented: $showRegenerateConfirm, titleVisibility: .visible) {
+            Button("覆盖并重新生成", role: .destructive) {
+                startExplanationGeneration(useCache: false)
+            }
+            Button("取消", role: .cancel) { }
+        }
         .alert("出错了", isPresented: Binding(get: { errorMessage != nil },
                                              set: { newValue in if !newValue { errorMessage = nil } })) {
             Button("好", role: .cancel) { errorMessage = nil }
@@ -1031,6 +1061,9 @@ struct MistakeDetailView: View {
         }
         .onChange(of: database.dataVersion) { _, _ in
             refresh()
+        }
+        .onDisappear {
+            explanationTask?.cancel()
         }
     }
 
@@ -1045,9 +1078,27 @@ struct MistakeDetailView: View {
                     VerifyBadge(status: mistake.verifyStatusEnum)
                     Spacer()
                 }
-                Text(mistake.errorReason.rawValue)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(mistake.errorReasonDisplay)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if mistake.errorReasonState == "待确认" {
+                        Text("错因待确认")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.orange.opacity(0.16)))
+                            .foregroundStyle(.orange)
+                    }
+                    if mistake.variantState == "未验证" {
+                        Text("变式未验证·待审核")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.orange.opacity(0.16)))
+                            .foregroundStyle(.orange)
+                    }
+                }
                 // 阶段2：题型/难度/考点路径/来源/日期齐全
                 Text(mistakeClassifyLine)
                     .font(.caption)
@@ -1065,6 +1116,24 @@ struct MistakeDetailView: View {
                 Text(mistakeSourceLine)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if !mistake.parentMistakeId.isEmpty {
+                    Text(parentLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !correctionHistory.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("修改历史（纠正会反哺下次分类）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(correctionHistory.prefix(5)) { record in
+                            Text("\(record.field)：「\(record.oldValue)」→「\(record.newValue)」")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                }
                 if !mistake.pitfallsText.isEmpty {
                     Text("易错点：\(mistake.pitfallsText)")
                         .font(.caption)
@@ -1320,7 +1389,28 @@ struct MistakeDetailView: View {
         if !mistake.knowledgePoints.isEmpty {
             parts.append(mistake.knowledgePoints.joined(separator: "、"))
         }
+        // S06 分类状态与置信度可见，未确定提示用户校正
+        if mistake.classifyState == "未确定" {
+            parts.append("分类未确定")
+        } else if mistake.classifyState == "待归类" {
+            parts.append("待归类")
+        }
+        if mistake.classifyConfidence > 0 {
+            parts.append("分类把握 \(Int((mistake.classifyConfidence * 100).rounded()))%")
+        }
         return parts.isEmpty ? "题型/难度未定" : parts.joined(separator: " · ")
+    }
+
+    private var parentLine: String {
+        if let parent = database.fetchMistake(id: mistake.parentMistakeId) {
+            let summary = parent.questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "变式题 · 母题：" + (summary.isEmpty ? "（原题为图片）" : String(summary.prefix(40)))
+        }
+        return "变式题 · 母题已关联（母题可能已删除）"
+    }
+
+    private var correctionHistory: [CorrectionRecord] {
+        KnowledgeTree.corrections(database: database, entityKind: "mistake", entityId: mistake.id)
     }
 
     private var mistakeSourceLine: String {
@@ -1423,6 +1513,8 @@ struct MistakeRedoView: View {
     @State private var mode: Int
     @State private var errorMessage: String? = nil
     @State private var showError = false
+    // S05 本次评分幂等 token：连点/重试只落库一次（数据库层按 token 去重）
+    @State private var reviewToken = UUID().uuidString
 
     init(mistake: Mistake,
          embedded: Bool = false,
@@ -1701,7 +1793,7 @@ struct MistakeRedoView: View {
         elapsed = seconds
         submitting = true
         do {
-            let updated = try database.applyReview(mistakeId: mistake.id, result: result, timeSeconds: seconds)
+            let updated = try database.applyReview(mistakeId: mistake.id, result: result, timeSeconds: seconds, reviewToken: reviewToken)
             resultMistake = updated
             submitted = true
             database.bumpDataVersion()
@@ -1763,6 +1855,232 @@ extension MistakeDetailView {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(PressableButtonStyle())
+        }
+    }
+}
+
+// MARK: - S04 单题 AI 标准解析（批次3）
+// 详情页直接生成【标准答案】【解题步骤】【易错点】三段解析：
+// 流式展示、可取消、完成后持久化并标待核验、失败保留旧解析可重试、显示本次费用。
+// 已有解析时重新生成必须先确认覆盖，手动编辑过的内容不被静默覆盖。
+extension MistakeDetailView {
+    private var hasExplanation: Bool {
+        !mistake.explanationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @ViewBuilder
+    var mistakeExplanationCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("AI 标准解析", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if hasExplanation && mistake.verifyStatusEnum == .pending {
+                        Text("AI生成 · 待核验")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                    }
+                }
+
+                if explanationGenerating {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在生成解析…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !explanationStreamingText.isEmpty {
+                        LatexTextView(text: explanationStreamingText)
+                    }
+                    Button(role: .destructive) {
+                        explanationTask?.cancel()
+                    } label: {
+                        Label("取消生成", systemImage: "xmark.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.bordered)
+                } else {
+                    if let explanationError {
+                        Text(explanationError)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        Button {
+                            startExplanationGeneration(useCache: false)
+                        } label: {
+                            Label("重试", systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    if let explanationCostText {
+                        Text(explanationCostText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        if hasExplanation {
+                            showRegenerateConfirm = true
+                        } else {
+                            startExplanationGeneration(useCache: true)
+                        }
+                    } label: {
+                        Label(hasExplanation ? "重新生成解析" : "AI 生成标准解析",
+                              systemImage: "wand.and.stars")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AppTheme.accent(colorScheme))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(AppTheme.accent(colorScheme).opacity(0.12))
+                            )
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    Text(hasExplanation
+                         ? "解析已保存在这道题里，重新打开不用再生成。"
+                         : "生成后会保存到这道题，重新打开不用再花钱生成。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func startExplanationGeneration(useCache: Bool) {
+        guard !explanationGenerating else { return }
+        let config = AIConfig.load()
+        let questionText: String
+        let imageData: Data?
+        switch StandardExplanationService.preflight(mistake: mistake, config: config) {
+        case .noContent:
+            explanationError = "这道题还没有题目文字也没有原图，先点右上角编辑补上题目，再生成解析"
+            explanationCostText = nil
+            return
+        case .notConfigured:
+            explanationError = "还没填 AI 密钥，先去设置里填好 API Key 再生成解析"
+            explanationCostText = nil
+            return
+        case .ready(let text, let data):
+            questionText = text
+            imageData = data
+        }
+
+        explanationGenerating = true
+        explanationStreamingText = ""
+        explanationError = nil
+        explanationCostText = nil
+
+        let generationId = UUID()
+        explanationGenerationId = generationId
+        let expectedExplanation = mistake.explanationText
+        let taskId = "mistake-\(mistakeId)"
+        let startedAt = Date()
+        let db = database
+        let mid = mistakeId
+        let subjectRaw = mistake.subjectRaw
+        DiagnosticLog.record(database: db, taskId: taskId,
+                             stage: "开始生成标准解析",
+                             model: config.model,
+                             message: "单题标准解析开始（科目 \(subjectRaw)，\(imageData == nil ? "纯文本" : "带原图")）")
+
+        explanationTask = Task { @MainActor in
+            var accumulated = ""
+            var finalUsage: AIUsageInfo? = nil
+            var finalCached = false
+            var finished = false
+            do {
+                let payload = StandardExplanationService.attachImage(
+                    StandardExplanationService.messages(subjectRaw: subjectRaw,
+                                                        questionText: questionText,
+                                                        hasImage: imageData != nil),
+                    imageData: imageData)
+                let stream = AIService.streamChat(
+                    config: config,
+                    messages: payload,
+                    purpose: StandardExplanationService.purpose,
+                    contextId: "mistake:\(mid)",
+                    useCache: useCache,
+                    database: db,
+                    maxTokens: 4000)
+                for try await event in stream {
+                    if Task.isCancelled { break }
+                    switch event {
+                    case .delta(let chunk):
+                        accumulated += chunk
+                        explanationStreamingText = accumulated
+                    case .finished(let usage, let cached):
+                        finalUsage = usage
+                        finalCached = cached
+                        finished = true
+                    }
+                }
+
+                if Task.isCancelled {
+                    explanationStreamingText = ""
+                    explanationError = "已取消生成，原题和旧解析都没动"
+                    DiagnosticLog.record(database: db, taskId: taskId,
+                                         stage: "标准解析已取消",
+                                         startedAt: startedAt,
+                                         model: config.model)
+                } else if !finished
+                            || accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // 流断了或空响应：按空响应失败处理，旧解析保留，可重试
+                    throw AIError.emptyResponse
+                } else {
+                    let result = try StandardExplanationService.persist(
+                        database: db, mistakeId: mid, generatedText: accumulated,
+                        expectedExplanation: expectedExplanation)
+                    explanationStreamingText = ""
+                    switch result {
+                    case .deleted:
+                        explanationError = "这道题已经被删了，解析没保存"
+                    case .conflict:
+                        explanationError = "生成期间解析被改过，这次没有覆盖你的修改。确认要用 AI 解析的话，点重新生成再来一次"
+                    case .saved:
+                        explanationCostText = StandardExplanationService.costText(
+                            usage: finalUsage, cached: finalCached,
+                            fallbackModel: config.model)
+                        refresh()
+                    }
+                    DiagnosticLog.record(database: db, taskId: taskId,
+                                         stage: "标准解析完成",
+                                         startedAt: startedAt,
+                                         model: finalUsage?.modelName ?? config.model,
+                                         message: explanationCostText ?? "解析已保存")
+                }
+            } catch {
+                explanationStreamingText = ""
+                if Task.isCancelled || error is CancellationError {
+                    explanationError = "已取消生成，原题和旧解析都没动"
+                    DiagnosticLog.record(database: db, taskId: taskId,
+                                         stage: "标准解析已取消",
+                                         startedAt: startedAt,
+                                         model: config.model)
+                } else {
+                    explanationError = StandardExplanationService.chineseFailureMessage(error)
+                    DiagnosticLog.record(database: db, taskId: taskId,
+                                         stage: "标准解析失败",
+                                         startedAt: startedAt,
+                                         model: config.model,
+                                         error: error,
+                                         message: explanationError ?? "")
+                }
+            }
+            // 只清自己的状态，防旧任务尾部覆盖新一轮生成
+            if explanationGenerationId == generationId {
+                explanationGenerating = false
+                explanationTask = nil
+                explanationGenerationId = nil
+            }
         }
     }
 }

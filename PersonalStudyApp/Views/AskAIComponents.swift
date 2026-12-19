@@ -306,7 +306,7 @@ struct SaveMistakeSheet: View {
             mistake.correctAnswer = correctAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
             mistake.sourceMaterialId = sourceMaterialId
             mistake.intervalDays = 1
-            mistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+            mistake.nextReviewDate = Calendar.current.startOfDay(for: Date()) // S05 今天入复习计划
             mistake.masteryRaw = "未掌握"
             // 阶段2：AI 解析存错题默认待核验，考点本地匹配
             mistake.verifyStatus = VerifyStatus.pending.rawValue

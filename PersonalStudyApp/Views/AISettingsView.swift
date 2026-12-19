@@ -15,6 +15,15 @@ struct AISettingsView: View {
     @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
     @AppStorage(AISettingsKeys.autoRouting) private var autoRoutingEnabled = true
     @AppStorage(AISettingsKeys.monthlyBudgetCredits) private var monthlyBudgetCredits = 0
+    @AppStorage(AISettingsKeys.visionModelName) private var visionModelName = ""
+    @AppStorage(AISettingsKeys.preferredEndpointId) private var preferredEndpointId = ""
+    @AppStorage(AISettingsKeys.perRequestBudgetCredits) private var perRequestBudgetCredits = 0
+    @AppStorage(AISettingsKeys.dailyBudgetCredits) private var dailyBudgetCredits = 0
+    @AppStorage(AISettingsKeys.bookBudgetCredits) private var bookBudgetCredits = 0
+    @AppStorage(AISettingsKeys.balanceRecordCredits) private var balanceRecordCredits = 0
+    @AppStorage(AISettingsKeys.balanceRecordAt) private var balanceRecordAt = 0.0
+    @State private var ledgerLogs: [AIUsageLog] = []
+    @State private var faultMessage = ""
 
     @State private var endpoints: [AIEndpoint] = []
     @State private var endpointKeys: [String: String] = [:]
@@ -48,7 +57,16 @@ struct AISettingsView: View {
                 Label(routeLabel.isEmpty ? AIService.currentRouteLabel() : routeLabel,
                       systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.subheadline.weight(.semibold))
-                Text("按下面顺序优先使用：主线路连续失败 3 次会熔断 60 秒并自动切备用线路，恢复后自动切回。不同线路的模型和价格可能不同，切换时以这里显示为准。")
+                Picker("手动指定线路", selection: $preferredEndpointId) {
+                    Text("自动（按顺序）").tag("")
+                    ForEach(endpoints) { endpoint in
+                        Text(endpoint.displayLabel).tag(endpoint.id)
+                    }
+                }
+                .onChange(of: preferredEndpointId) { _, _ in
+                    routeLabel = AIService.currentRouteLabel()
+                }
+                Text("按下面顺序优先使用：主线路连续失败 3 次会熔断 60 秒并自动切备用线路，恢复后自动切回。手动指定后优先用那条，熔断时仍自动切备用。不同线路的模型和价格可能不同，切换时以这里显示为准。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 NavigationLink {
@@ -136,6 +154,8 @@ struct AISettingsView: View {
                 }
             }
 
+            visionSection
+
             Section("轻量模型（打标签等简单任务）") {
                 TextField("模型名（留空自动用 claude-haiku-5.5）", text: $lightModelName)
                     .textInputAutocapitalization(.never)
@@ -205,6 +225,7 @@ struct AISettingsView: View {
                 Text("本月估算花费达到预算后 AI 会停下并提醒。花费按价格表估算，实际以服务商账单为准。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                budgetSteppers
             }
 
             Section("本月花费") {
@@ -229,6 +250,8 @@ struct AISettingsView: View {
                     LabeledContent(item.model) { Text("\(item.count)").monospacedDigit() }
                 }
             }
+
+            ledgerSection
         }
         .navigationTitle("AI 接口")
         .navigationBarTitleDisplayMode(.large)
@@ -237,6 +260,135 @@ struct AISettingsView: View {
         .dismissKeyboardOnBlankTap()
         .onAppear { loadAll() }
         .onChange(of: database.dataVersion) { _, _ in refreshCost() }
+    }
+
+    @ViewBuilder
+    private var visionSection: some View {
+        Section("视觉模型（看图专用，可留空）") {
+            TextField("模型名（留空用主模型看图）", text: $visionModelName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            NavigationLink {
+                AIModelListView(title: "选视觉模型",
+                                presets: AIService.mainModelPresets,
+                                fetched: fetchedModels,
+                                selection: $visionModelName,
+                                allowAuto: true)
+            } label: {
+                LabeledContent("从列表选") {
+                    Text(visionModelName.isEmpty ? "用主模型" : visionModelName)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            let effective = visionModelName.isEmpty ? modelName : visionModelName
+            Text("当前看图模型 \(effective)：\(AIModelCapability.capabilityLabel(forModel: effective))。已知纯文本模型不会收到图片任务，会被拦下并中文提醒。")
+                .font(.footnote)
+                .foregroundStyle(AIModelCapability.canReceiveImage(model: effective) ? Color.secondary : Color.orange)
+        }
+    }
+
+    @ViewBuilder
+    private var budgetSteppers: some View {
+        Stepper(value: $perRequestBudgetCredits, in: 0...1000000, step: 10000) {
+            LabeledContent("单次上限") {
+                Text(perRequestBudgetCredits == 0 ? "不限" : "\(perRequestBudgetCredits) 积分").monospacedDigit()
+            }
+        }
+        Stepper(value: $dailyBudgetCredits, in: 0...10000000, step: 50000) {
+            LabeledContent("每日上限") {
+                Text(dailyBudgetCredits == 0 ? "不限" : "\(dailyBudgetCredits) 积分").monospacedDigit()
+            }
+        }
+        Stepper(value: $bookBudgetCredits, in: 0...10000000, step: 50000) {
+            LabeledContent("整本书上限") {
+                Text(bookBudgetCredits == 0 ? "不限" : "\(bookBudgetCredits) 积分").monospacedDigit()
+            }
+        }
+        Text("发起前先预估费用：单次预估超上限、或今日/本月/本书累计将超上限，都会拦下不发请求。整本书按同一份资料的累计花费算。")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        Stepper(value: $balanceRecordCredits, in: 0...100000000, step: 100000) {
+            LabeledContent("记录的剩余额度") {
+                Text(balanceRecordCredits == 0 ? "未记录" : "\(balanceRecordCredits) 积分").monospacedDigit()
+            }
+        }
+        Button {
+            balanceRecordAt = Date().timeIntervalSince1970
+        } label: {
+            Label("把上面额度记为现在余额", systemImage: "wallet.pass")
+        }
+        if balanceRecordAt > 0 {
+            Text("余额记录于 \(Date(timeIntervalSince1970: balanceRecordAt).formatted(date: .abbreviated, time: .shortened))，之后花费以账本估算扣减，实际以服务商为准。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var ledgerEntries: [AILedgerEntry] {
+            return ledgerLogs.map { log in
+                AILedgerEntry(
+                    modelName: log.modelName, purpose: log.purpose,
+                    success: log.success, cacheHit: log.cacheHit,
+                    promptTokens: log.promptTokens ?? 0,
+                    completionTokens: log.completionTokens ?? 0,
+                    cachedTokens: log.cachedTokens, cachedKnown: log.cachedKnown,
+                    costCredits: log.cacheHit ? 0 : AIService.estimatedCostCredits(
+                        model: log.modelName,
+                        usage: AIUsageInfo(promptTokens: log.promptTokens ?? 0,
+                                           completionTokens: log.completionTokens ?? 0,
+                                           estimated: log.tokenEstimated,
+                                           cachedTokens: log.cachedTokens)),
+                    costState: log.costState)
+            }
+    }
+
+    private var ledgerSummary: AILedgerSummary {
+        AILedgerEntry.summarize(ledgerEntries)
+    }
+
+    @ViewBuilder
+    private var ledgerSection: some View {
+        Section("费用账本（最近 30 条）") {
+            let summary = ledgerSummary
+            LabeledContent("本地缓存命中率") {
+                Text(summary.total == 0 ? "暂无" : "\(Int((summary.cacheHitRate * 100).rounded()))%（\(summary.cacheHitCount)/\(summary.total)）")
+                    .monospacedDigit()
+            }
+            LabeledContent("费用待核实") { Text("\(summary.unknownCostCount) 条").monospacedDigit() }
+            LabeledContent("提示缓存无法确认") { Text("\(summary.cachedUnknownCount) 条").monospacedDigit() }
+            Button {
+                faultMessage = "模拟自检（不收费）："
+                    + AIFaultOutcome.faultSummary(AIFaultOutcome.simulateFaults())
+                    + "。真机断网/限流等场景仍待集中验收。"
+            } label: {
+                Label("接口故障模拟自检（60 场景）", systemImage: "stethoscope")
+            }
+            if !faultMessage.isEmpty {
+                Text(faultMessage).font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(ledgerLogs) { log in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text(log.modelName.isEmpty ? "未知模型" : log.modelName)
+                            .font(.subheadline.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                        Text(log.costState.isEmpty ? (log.cacheHit ? "缓存命中" : (log.success ? "已确认" : "失败")) : log.costState)
+                            .font(.caption)
+                            .foregroundStyle(log.costState == "待核实" ? Color.orange : Color.secondary)
+                    }
+                    Text("\(log.usedAt.formatted(date: .abbreviated, time: .shortened)) · \(log.purpose)\(log.endpointName.isEmpty ? "" : " · \(log.endpointName)")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("输入 \(log.promptTokens ?? 0) · 输出 \(log.completionTokens ?? 0)\(log.tokenEstimated ? "（估算）" : "") · \(AILedgerEntry.cachedLabel(AILedgerEntry(modelName: log.modelName, purpose: log.purpose, success: log.success, cacheHit: log.cacheHit, promptTokens: log.promptTokens ?? 0, completionTokens: log.completionTokens ?? 0, cachedTokens: log.cachedTokens, cachedKnown: log.cachedKnown, costCredits: nil, costState: log.costState)))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+            if ledgerLogs.isEmpty {
+                Text("还没有 AI 调用记录。用一次问 AI 后这里会出现明细。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -352,6 +504,7 @@ struct AISettingsView: View {
     }
 
     private func refreshCost() {
+        ledgerLogs = database.aiLedgerLogs(limit: 30)
         monthCost = database.aiMonthCostAndCached()
         aiUsage = database.aiUsageThisMonth()
         tokenTotals = database.aiTokenTotalsThisMonth()
@@ -526,7 +679,7 @@ struct AIModelListView: View {
                                 Text(option.name)
                                     .foregroundStyle(.primary)
                                     .multilineTextAlignment(.leading)
-                                Text(option.priceLabel ?? "无参考价（价格表里没有，不瞎标）")
+                                Text((option.priceLabel ?? "无参考价（价格表里没有，不瞎标）") + " · " + AIModelCapability.capabilityLabel(forModel: option.name))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 if option.isFetched {

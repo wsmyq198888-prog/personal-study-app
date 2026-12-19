@@ -73,6 +73,7 @@ struct DailyReviewView: View {
     @State private var cardRevealed = false
     @State private var cardAssessed = false
     @State private var cardErrorText = ""
+    @State private var cardReviewToken = UUID().uuidString
     @State private var streak: Int = 0
     @State private var weakTop: [KnowledgePointStat] = []
     @State private var masterySummary: String = ""
@@ -93,7 +94,9 @@ struct DailyReviewView: View {
     }()
 
     private static func todayString() -> String {
-        sessionDateFormatter.string(from: Date())
+        // 跨时区旅行后按当前时区判「今天」，不沿用首次创建 formatter 时的时区
+        sessionDateFormatter.timeZone = TimeZone.current
+        return sessionDateFormatter.string(from: Date())
     }
 
     private var progressFraction: Double {
@@ -300,12 +303,14 @@ struct DailyReviewView: View {
             )
         }
         .buttonStyle(PressableButtonStyle())
+        .disabled(cardAssessed)
     }
 
     private func assessCard(_ card: KnowledgeCard, result: ReviewResult) {
         guard !cardAssessed else { return }
         do {
-            let updated = try database.applyCardReview(cardId: card.id, result: result)
+            // S05 token 幂等：连点/重试同 token 只落库一次
+            let updated = try database.applyCardReview(cardId: card.id, result: result, reviewToken: cardReviewToken)
             recordAssessment(result: result,
                              wasMastered: card.mastery == .mastered,
                              isMastered: updated.mastery == .mastered)
@@ -525,6 +530,30 @@ struct DailyReviewView: View {
             }
             saveSession()
         }
+        // S05 重启不回退：强退发生在「评分已落库、会话进度还没存上」之间时，
+        // assessedIndex 落后于真实进度。用今天复习历史识别已评项，补计数并跳过，
+        // 不让同一项重评（历史不重复、FSRS 不二次推进）。
+        let assessedToday = database.todayReviewResults()
+        var skippedAssessed = false
+        while index < queue.count, assessedIndex < index,
+              let result = assessedToday[queue[index].id] {
+            let masteredNow: Bool
+            switch queue[index] {
+            case .mistake(let m): masteredNow = m.mastery == .mastered
+            case .card(let c): masteredNow = c.mastery == .mastered
+            }
+            // wasMastered 传当前值：新掌握不重复计数（保守）
+            recordAssessment(result: result, wasMastered: masteredNow, isMastered: masteredNow)
+            index += 1
+            skippedAssessed = true
+        }
+        if skippedAssessed {
+            if index >= queue.count {
+                finishSession()
+                return
+            }
+            saveSession()
+        }
         resetCardState()
         let idsSet = Set(queue.map(\.id))
         remainingDue = allDueItems().filter { !idsSet.contains($0.id) }.count
@@ -536,61 +565,19 @@ struct DailyReviewView: View {
             + database.dueKnowledgeCards().map(ReviewQueueItem.card)
     }
 
-    /// 科目均衡排队：按科目分桶轮转取（桶内到期早优先、错题卡片交错），
-    /// 总量上限 dailyLimit 与时长上限 dailyMinutes 任一到顶即停，剩余顺延。
+    /// S11 科目均衡排队：走 TodayBalancer 纯逻辑（已选数优先轮转防后排科目饿死、
+    /// 桶内到期早优先、总量/时长双上限、第一项保底），剩余顺延。
     private func balancedQueue(from items: [ReviewQueueItem]) -> [ReviewQueueItem] {
-        var buckets: [String: [ReviewQueueItem]] = [:]
-        for subject in Subject.allCases {
-            let subjectItems = items.filter { $0.subject == subject }
-            let mistakes = subjectItems.filter {
-                if case .mistake = $0 { return true }
-                return false
-            }.sorted { $0.dueDate < $1.dueDate }
-            let cards = subjectItems.filter {
-                if case .card = $0 { return true }
-                return false
-            }.sorted { $0.dueDate < $1.dueDate }
-            var merged: [ReviewQueueItem] = []
-            var mi = 0
-            var ci = 0
-            while mi < mistakes.count || ci < cards.count {
-                if mi < mistakes.count {
-                    merged.append(mistakes[mi])
-                    mi += 1
-                }
-                if ci < cards.count {
-                    merged.append(cards[ci])
-                    ci += 1
-                }
-            }
-            buckets[subject.rawValue] = merged
+        // 同科内错题/卡片交错由 dueDate 排序后 id 稳定序近似；均衡与上限由核心保证
+        let balancerItems = items.map {
+            TodayBalancer.Item(id: $0.id, subjectRaw: $0.subject.rawValue,
+                               dueDate: $0.dueDate, minutes: $0.estimatedMinutes)
         }
-
-        let limit = max(1, dailyLimit)
-        let minutesCap = max(5, dailyMinutes)
-        var result: [ReviewQueueItem] = []
-        var estimated = 0
-        var progressed = true
-        while result.count < limit && progressed {
-            progressed = false
-            for subject in Subject.allCases {
-                guard result.count < limit else { break }
-                guard var bucket = buckets[subject.rawValue], !bucket.isEmpty else { continue }
-                // 时长到顶就顺延（第一项无论如何先做）；桶内找能塞下的项，
-                // 避免大项挡住后面的知识点卡
-                let pickIndex = result.isEmpty ? 0 : bucket.firstIndex(where: {
-                    estimated + $0.estimatedMinutes <= minutesCap
-                })
-                guard let pickIndex else { continue }
-                let next = bucket[pickIndex]
-                bucket.remove(at: pickIndex)
-                buckets[subject.rawValue] = bucket
-                result.append(next)
-                estimated += next.estimatedMinutes
-                progressed = true
-            }
-        }
-        return result
+        let ids = TodayBalancer.balance(items: balancerItems,
+                                        limit: max(1, dailyLimit),
+                                        minutesCap: max(5, dailyMinutes))
+        let byId = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ids.compactMap { byId[$0] }
     }
 
     private func startNewSession() {
@@ -620,8 +607,11 @@ struct DailyReviewView: View {
         }.count
         let cardCount = queue.count - mistakeCount
         let estimated = queue.reduce(0) { $0 + $1.estimatedMinutes }
-        let subjects = Set(queue.map(\.subject.rawValue)).count
-        planNote = "今日任务 \(queue.count) 项（错题 \(mistakeCount) + 知识点 \(cardCount)，\(subjects) 科均衡，约 \(estimated) 分钟"
+        let subjectCounts = Subject.allCases.compactMap { subject -> String? in
+            let count = queue.filter { $0.subject == subject }.count
+            return count > 0 ? "\(subject.rawValue)\(count)" : nil
+        }.joined(separator: "·")
+        planNote = "今日任务 \(queue.count) 项（错题 \(mistakeCount) + 知识点 \(cardCount)，\(subjectCounts)，约 \(estimated) 分钟"
             + (remainingDue > 0 ? "；还有 \(remainingDue) 项顺延" : "") + "）"
         index = 0
         correctCount = 0
@@ -638,6 +628,7 @@ struct DailyReviewView: View {
         cardRevealed = false
         cardAssessed = false
         cardErrorText = ""
+        cardReviewToken = UUID().uuidString
     }
 
     private func advance() {
@@ -655,9 +646,10 @@ struct DailyReviewView: View {
         tomorrowDueCount = database.tomorrowDueCount()
         streak = database.streakDays()
         let stats = database.todayStats()
-        let mastered = max(0, stats.mistakeTotal - stats.notMasteredCount)
-        masterySummary = stats.mistakeTotal > 0
-            ? "错题共 \(stats.mistakeTotal) 道，未掌握 \(stats.notMasteredCount) 道，其余 \(mastered) 道复习中/已掌握；今日已复习 \(stats.reviewedTodayCount) 项。"
+        // S12：掌握率只算已确认题，待核验/未验证变式单列不进分母
+        let overview = database.masteryOverview()
+        masterySummary = overview.confirmedTotal > 0 || overview.pendingVerify > 0 || overview.unverifiedVariant > 0
+            ? "已确认错题 \(overview.confirmedTotal) 道：已掌握 \(overview.mastered)（\(Int((overview.masteryRate * 100).rounded()))%）、复习中 \(overview.reviewing)、未掌握 \(overview.notMastered)；待核验 \(overview.pendingVerify)、未验证变式 \(overview.unverifiedVariant) 不计入掌握率。知识卡 \(overview.cardTotal) 张（已掌握 \(overview.cardMastered)、到期 \(overview.cardDue)）。近7天复习 \(overview.reviewTotal7d) 次，独立做对 \(Int((overview.independentRate7d * 100).rounded()))%。今日已复习 \(stats.reviewedTodayCount) 项。"
             : "还没有错题记录。"
         weakTop = Array(database.knowledgePointStats(subject: nil)
             .filter { $0.notMasteredCount > 0 }

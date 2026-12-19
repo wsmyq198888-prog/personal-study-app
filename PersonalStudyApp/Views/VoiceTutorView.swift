@@ -573,48 +573,37 @@ final class VoiceTutorController: NSObject, ObservableObject {
     private func handlePartial(_ text: String, isFinal: Bool) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let stopWords = ["等一下", "等一等", "停一下", "没懂", "听不懂", "不理解", "先停"]
-        let isStop = stopWords.contains { trimmed.contains($0) }
-
-        if state == .speaking || state == .thinking {
-            // 刚收尾那句的识别残留（同一句被重复上报）不算打断
-            let heardNow = normalized(trimmed)
-            if Date().timeIntervalSince(lastFinalizedAt) < 3,
-               !lastFinalizedNormalized.isEmpty,
-               lastFinalizedNormalized.contains(heardNow) || heardNow == lastFinalizedNormalized {
-                return
+        let decision = VoiceEventCore.decide(
+            isSpeakingOrThinking: state == .speaking || state == .thinking,
+            isListening: state == .listening,
+            heardRaw: trimmed,
+            spokenNormalizedAll: spokenNormalizedAll,
+            lastFinalizedNormalized: lastFinalizedNormalized,
+            secondsSinceFinalized: Date().timeIntervalSince(lastFinalizedAt))
+        switch decision {
+        case .ignore:
+            return
+        case .interrupt:
+            let interruptDetectedAt = Date()
+            interrupt(manual: false)
+            VoiceTestStore.add(VoiceTestRecord(
+                kind: "interrupt",
+                seconds: Date().timeIntervalSince(interruptDetectedAt),
+                note: "文本判定→停声"))
+            partialText = trimmed
+            scheduleSilenceFinalize()
+        case .listen:
+            partialText = trimmed
+            lastPartialAt = Date()
+            if !prewarmedThisUtterance {
+                prewarmedThisUtterance = true
+                AIService.prewarm(config: voiceConfig(hasImage: false))
             }
-            // 回声过滤：识别到的若是 AI 正在念的内容，忽略
-            let heard = normalized(trimmed)
-            if !isStop, heard.count >= 2, spokenNormalizedAll.contains(heard) {
-                return
-            }
-            if isStop || heard.count >= 3 {
-                // 语音打断：立刻停朗读与生成，用户这句作为新一轮输入
-                let interruptDetectedAt = Date()
-                interrupt(manual: false)
-                VoiceTestStore.add(VoiceTestRecord(
-                    kind: "interrupt",
-                    seconds: Date().timeIntervalSince(interruptDetectedAt),
-                    note: "文本判定→停声"))
-                partialText = trimmed
+            if isFinal {
+                finalizeUserUtterance()
+            } else {
                 scheduleSilenceFinalize()
             }
-            return
-        }
-
-        guard state == .listening else { return }
-        partialText = trimmed
-        lastPartialAt = Date()
-        // 用户一开口就预热连接（不提前发请求），说完发请求时连接已就绪
-        if !prewarmedThisUtterance {
-            prewarmedThisUtterance = true
-            AIService.prewarm(config: voiceConfig(hasImage: false))
-        }
-        if isFinal {
-            finalizeUserUtterance()
-        } else {
-            scheduleSilenceFinalize()
         }
     }
 
@@ -865,7 +854,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         do {
             try database.saveMistake(mistake)
             database.bumpDataVersion()
-            savedMessage = "已存为错题，明天进入复习。"
+            savedMessage = "已存为错题，今天就能在今日复习里练。"
         } catch {
             errorText = "保存失败：\(chineseErrorMessage(error))"
         }

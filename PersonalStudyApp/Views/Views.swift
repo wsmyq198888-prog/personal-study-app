@@ -50,6 +50,10 @@ struct ContentView: View {
         .onChange(of: database.dataVersion) { _, _ in
             dueBadge = database.todayStats().dueCount
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openTodayTab)) { _ in
+            selectedTab = 0
+            dueBadge = database.todayStats().dueCount
+        }
     }
 }
 
@@ -251,8 +255,9 @@ struct TodayView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 16))
                                 }
                                 .buttonStyle(PressableButtonStyle())
-                                .disabled(stats.dueCount == 0)
-                                .opacity(stats.dueCount == 0 ? 0.45 : 1)
+                                // S05 有未完会话时即使到期数为 0 也能继续（最后一项已评、强退未进总结页）
+                                .disabled(stats.dueCount == 0 && !hasSavedSession)
+                                .opacity(stats.dueCount == 0 && !hasSavedSession ? 0.45 : 1)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -613,6 +618,7 @@ struct LibraryView: View {
     @State private var bookFilter: String?
     @State private var chapterFilter: String?
     @State private var sourceFilter: String?
+    @State private var pageHits: [AppDatabase.PageSearchHit] = []
     @State private var bookOptions: [String] = []
     @State private var chapterOptions: [String] = []
     @State private var sourceOptions: [String] = []
@@ -665,6 +671,21 @@ struct LibraryView: View {
                                 }
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(AppTheme.accent(colorScheme))
+                            }
+                        }
+
+                        if isSearching && !pageHits.isEmpty {
+                            Text("原文命中 \(pageHits.count) 页（点开直达原页）")
+                                .font(.subheadline.weight(.semibold))
+                            ForEach(pageHits) { hit in
+                                NavigationLink {
+                                    MaterialDetailView(materialId: hit.material.id,
+                                                       initialMaterial: hit.material,
+                                                       initialPageIndex: hit.pageIndex)
+                                } label: {
+                                    pageHitRow(hit)
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
 
@@ -874,6 +895,35 @@ struct LibraryView: View {
         .buttonStyle(.plain)
     }
 
+    private func pageHitRow(_ hit: AppDatabase.PageSearchHit) -> some View {
+        GlassCard(radius: 16, padding: 14, level: .thin,
+                  glow: AppTheme.subjectColor(hit.material.subject, colorScheme)) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    SubjectBadge(subject: hit.material.subject)
+                    Text(blankText(hit.material.title, fallback: "未命名资料"))
+                        .font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text("第 \(hit.pageIndex + 1) 页")
+                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
+                highlightedSnippet(hit.bodyText)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    /// S22 高亮片段：高亮段与原文逐字一致（BankBuildCore.snippetSegments）
+    private func highlightedSnippet(_ body: String) -> Text {
+        BankBuildCore.snippetSegments(text: body, query: searchText.trimmingCharacters(in: .whitespacesAndNewlines))
+            .reduce(Text("")) { acc, seg in
+                acc + (seg.highlighted
+                    ? Text(seg.text).bold().foregroundColor(AppTheme.accent(colorScheme))
+                    : Text(seg.text))
+            }
+    }
+
     private func materialRow(_ material: Material) -> some View {
         GlassCard(
             radius: 16,
@@ -929,6 +979,9 @@ struct LibraryView: View {
         }
 
         materials = fetchedMaterials
+        pageHits = isSearching
+            ? database.searchPageHits(subject: selectedSubject, query: searchText)
+            : []
         counts = database.subjectMaterialCounts()
 
         // 筛选选项来自全部资料（不受当前科目/搜索影响），去重排序
@@ -967,6 +1020,11 @@ struct MistakesView: View {
     @State private var dateFilter: String? = nil
     @State private var verifyFilter: VerifyStatus? = nil
     @State private var showUnmatchedOnly = false
+    // S09：分类状态/变式/错因待确认维度 + 筛选计数
+    @State private var classifyFilter: String? = nil
+    @State private var variantFilter: String? = nil
+    @State private var errorPendingOnly = false
+    @State private var totalCount = 0
     @State private var showReclassify = false
     @State private var showEditor = false
     @State private var showExamSplit = false
@@ -984,6 +1042,8 @@ struct MistakesView: View {
                         reasonChips
                         masteryChips
                         trustChips
+                        classifyVariantChips
+                        filterSummaryRow
                         typeDifficultyChips
                         sourceDateChips
                         if !knowledgeOptions.isEmpty {
@@ -1107,6 +1167,9 @@ struct MistakesView: View {
             .onChange(of: dateFilter) { _, _ in reload() }
             .onChange(of: verifyFilter) { _, _ in reload() }
             .onChange(of: showUnmatchedOnly) { _, _ in reload() }
+            .onChange(of: classifyFilter) { _, _ in reload() }
+            .onChange(of: variantFilter) { _, _ in reload() }
+            .onChange(of: errorPendingOnly) { _, _ in reload() }
             .sensoryFeedback(.selection, trigger: filter)
         }
     }
@@ -1115,7 +1178,8 @@ struct MistakesView: View {
         filter != .all || reasonFilter != nil || masteryFilter != nil
             || knowledgeFilter != nil || typeFilter != nil || difficultyFilter != nil
             || sourceFilter != nil || dateFilter != nil || verifyFilter != nil
-            || showUnmatchedOnly
+            || showUnmatchedOnly || classifyFilter != nil || variantFilter != nil
+            || errorPendingOnly
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1231,6 +1295,61 @@ struct MistakesView: View {
         }
     }
 
+    private var classifyVariantChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(title: "全部分类", icon: "folder", color: AppTheme.accent(colorScheme),
+                           isSelected: classifyFilter == nil,
+                           action: { classifyFilter = nil })
+                ForEach(["已归类", "未确定", "待归类"], id: \.self) { state in
+                    FilterChip(title: state, icon: "folder.badge.questionmark", color: .purple,
+                               isSelected: classifyFilter == state,
+                               action: { classifyFilter = classifyFilter == state ? nil : state })
+                }
+                FilterChip(title: "变式题", icon: "arrow.triangle.branch", color: .teal,
+                           isSelected: variantFilter == "变式题",
+                           action: { variantFilter = variantFilter == "变式题" ? nil : "变式题" })
+                FilterChip(title: "未验证变式", icon: "exclamationmark.shield", color: .orange,
+                           isSelected: variantFilter == "未验证变式",
+                           action: { variantFilter = variantFilter == "未验证变式" ? nil : "未验证变式" })
+                FilterChip(title: "错因待确认", icon: "questionmark.circle", color: .orange,
+                           isSelected: errorPendingOnly,
+                           action: { errorPendingOnly.toggle() })
+            }
+        }
+    }
+
+    private var filterSummaryRow: some View {
+        HStack(spacing: 8) {
+            Text(isFiltering ? "筛选结果 \(mistakes.count) 道（当前科目/搜索范围 \(totalCount) 道）" : "共 \(totalCount) 道")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer()
+            if isFiltering {
+                Button("清除全部筛选") { clearAllFilters() }
+                    .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private func clearAllFilters() {
+        filter = .all
+        searchText = ""
+        reasonFilter = nil
+        masteryFilter = nil
+        knowledgeFilter = nil
+        typeFilter = nil
+        difficultyFilter = nil
+        sourceFilter = nil
+        dateFilter = nil
+        verifyFilter = nil
+        showUnmatchedOnly = false
+        classifyFilter = nil
+        variantFilter = nil
+        errorPendingOnly = false
+    }
+
     private var typeDifficultyChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -1247,6 +1366,9 @@ struct MistakesView: View {
                                isSelected: difficultyFilter == value,
                                action: { difficultyFilter = difficultyFilter == value ? nil : value })
                 }
+                FilterChip(title: "难度未标注", icon: "star.slash", color: .gray,
+                           isSelected: difficultyFilter == 0,
+                           action: { difficultyFilter = difficultyFilter == 0 ? nil : 0 })
             }
         }
     }
@@ -1254,7 +1376,7 @@ struct MistakesView: View {
     private var sourceDateChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(["全部来源", "资料/试卷", "手动录入"], id: \.self) { source in
+                ForEach(["全部来源", "资料/试卷", "手动录入", "变式题"], id: \.self) { source in
                     FilterChip(title: source, icon: "tray.full", color: AppTheme.accent(colorScheme),
                                isSelected: source == "全部来源" ? sourceFilter == nil : sourceFilter == source,
                                action: { sourceFilter = source == "全部来源" ? nil : source })
@@ -1452,33 +1574,21 @@ struct MistakesView: View {
         }
         knowledgeOptions = Array(options.prefix(30))
 
-        let calendar = Calendar.current
-        let now = Date()
-        mistakes = base.filter { mistake in
-            if let knowledgeFilter, !mistake.knowledgePoints.contains(knowledgeFilter) { return false }
-            if let typeFilter, mistake.questionType != typeFilter { return false }
-            if let difficultyFilter, mistake.difficulty != difficultyFilter { return false }
-            if let verifyFilter, mistake.verifyStatus != verifyFilter.rawValue { return false }
-            if showUnmatchedOnly, !mistake.primaryNodeId.isEmpty { return false }
-            if let sourceFilter {
-                let fromMaterial = mistake.sourceMaterialId != nil || mistake.tags.contains("试卷切题")
-                if sourceFilter == "资料/试卷" && !fromMaterial { return false }
-                if sourceFilter == "手动录入" && fromMaterial { return false }
-            }
-            if let dateFilter {
-                let days: Int
-                switch dateFilter {
-                case "今天": days = 0
-                case "近7天": days = 7
-                default: days = 30
-                }
-                let start = days == 0
-                    ? calendar.startOfDay(for: now)
-                    : (calendar.date(byAdding: .day, value: -days, to: now) ?? now)
-                if mistake.createdAt < start { return false }
-            }
-            return true
-        }
+        totalCount = base.count
+        // S09：统一走 MistakeFilterCriteria 口径（自然日/分类/变式/来源含变式）
+        let criteria = MistakeFilterCriteria(
+            knowledge: knowledgeFilter,
+            questionType: typeFilter,
+            difficulty: difficultyFilter,
+            verifyStatus: verifyFilter?.rawValue,
+            classifyState: classifyFilter ?? (showUnmatchedOnly ? "待归类" : nil),
+            variantOnly: variantFilter == "变式题",
+            unverifiedVariantOnly: variantFilter == "未验证变式",
+            errorReasonPendingOnly: errorPendingOnly,
+            source: sourceFilter,
+            dateRange: dateFilter
+        )
+        mistakes = base.filter { criteria.matches($0) }
     }
 }
 

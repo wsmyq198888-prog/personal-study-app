@@ -16,6 +16,10 @@ enum ErrorReason: String, CaseIterable, Codable {
     case calculation = "计算失误"
     case careless = "审题不仔细"
     case noMethod = "方法缺失"
+    // S07 补齐规划错因类目（旧 rawValue 不变，历史数据/统计口径兼容）
+    case writing = "书写规范问题"
+    case omission = "粗心遗漏"
+    case timeManagement = "时间管理"
     case other = "其他"
 }
 
@@ -208,6 +212,13 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
     var verifyStatus: String = VerifyStatus.confirmed.rawValue
     var pitfallsText: String = ""
     var classifyState: String = ""
+    // S06/S07/S08（v14）：分类置信度 0=未标注；自定义错因；错因待确认/已确认；
+    // 变式题母题关联与验证状态（"" 普通题 / 未验证 / 已验证）
+    var classifyConfidence: Double = 0
+    var customErrorReason: String = ""
+    var errorReasonState: String = ""
+    var parentMistakeId: String = ""
+    var variantState: String = ""
 
     init(
         id: String = UUID().uuidString,
@@ -333,6 +344,11 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         verifyStatus = try c.decodeIfPresent(String.self, forKey: .verifyStatus) ?? VerifyStatus.confirmed.rawValue
         pitfallsText = try c.decodeIfPresent(String.self, forKey: .pitfallsText) ?? ""
         classifyState = try c.decodeIfPresent(String.self, forKey: .classifyState) ?? ""
+        classifyConfidence = try c.decodeIfPresent(Double.self, forKey: .classifyConfidence) ?? 0
+        customErrorReason = try c.decodeIfPresent(String.self, forKey: .customErrorReason) ?? ""
+        errorReasonState = try c.decodeIfPresent(String.self, forKey: .errorReasonState) ?? ""
+        parentMistakeId = try c.decodeIfPresent(String.self, forKey: .parentMistakeId) ?? ""
+        variantState = try c.decodeIfPresent(String.self, forKey: .variantState) ?? ""
     }
 
     enum CodingKeys: String, CodingKey {
@@ -345,6 +361,15 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         case myProcessText, solutionMethodsText, agentSourceRefsJSON, agentAnalyzedAt
         case questionType, difficulty, primaryNodeId, secondaryNodeIdsJSON, verifyStatus
         case pitfallsText, classifyState
+        case classifyConfidence, customErrorReason, errorReasonState
+        case parentMistakeId, variantState
+    }
+
+    /// S07 错因展示：选「其他」且填了自定义原因时显示自定义内容
+    var errorReasonDisplay: String {
+        let custom = customErrorReason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if errorReason == .other && !custom.isEmpty { return "其他：" + custom }
+        return errorReason.rawValue
     }
 
     var tags: [String] {
@@ -629,6 +654,11 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
     var errorMessage: String?
     var tokenEstimated: Bool = false
     var cachedTokens: Int = 0
+    // S16 账本：上下文（整本书预算分组）/费用状态/线路/提示缓存是否可确认
+    var contextId: String = ""
+    var costState: String = ""
+    var endpointName: String = ""
+    var cachedKnown: Bool = false
 
     init(
         id: String = UUID().uuidString,
@@ -641,7 +671,11 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         completionTokens: Int? = nil,
         errorMessage: String? = nil,
         tokenEstimated: Bool = false,
-        cachedTokens: Int = 0
+        cachedTokens: Int = 0,
+        contextId: String = "",
+        costState: String = "",
+        endpointName: String = "",
+        cachedKnown: Bool = false
     ) {
         self.id = id
         self.usedAt = usedAt
@@ -654,6 +688,10 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         self.errorMessage = errorMessage
         self.tokenEstimated = tokenEstimated
         self.cachedTokens = cachedTokens
+        self.contextId = contextId
+        self.costState = costState
+        self.endpointName = endpointName
+        self.cachedKnown = cachedKnown
     }
 
     // 兼容旧备份（无 tokenEstimated 字段）
@@ -670,11 +708,16 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         tokenEstimated = try c.decodeIfPresent(Bool.self, forKey: .tokenEstimated) ?? false
         cachedTokens = try c.decodeIfPresent(Int.self, forKey: .cachedTokens) ?? 0
+        contextId = try c.decodeIfPresent(String.self, forKey: .contextId) ?? ""
+        costState = try c.decodeIfPresent(String.self, forKey: .costState) ?? ""
+        endpointName = try c.decodeIfPresent(String.self, forKey: .endpointName) ?? ""
+        cachedKnown = try c.decodeIfPresent(Bool.self, forKey: .cachedKnown) ?? false
     }
 
     enum CodingKeys: String, CodingKey {
         case id, usedAt, modelName, purpose, success, cacheHit
         case promptTokens, completionTokens, errorMessage, tokenEstimated, cachedTokens
+        case contextId, costState, endpointName, cachedKnown
     }
 }
 
@@ -1055,6 +1098,8 @@ struct AgentPageIndex: Codable, FetchableRecord, PersistableRecord, Identifiable
     var updatedAt: Date = Date()
     // 阶段2（v13）：本页教辅内容映射到的课标节点 ID 列表
     var mappedNodeIdsJSON: String = "[]"
+    // S23（v17）：逐页地图状态 done/empty/missing，空=旧数据未标注
+    var mapStatus: String = ""
 
     var knowledgePoints: [String] {
         get { decodeKnowledgePoints(knowledgePointsJSON) }
@@ -1131,6 +1176,8 @@ struct BankQuestion: Codable, FetchableRecord, PersistableRecord, Identifiable, 
     var verifyStatus: String = VerifyStatus.pending.rawValue
     var pitfallsText: String = ""
     var classifyState: String = ""
+    // S24（v17）：详解重新生成时旧详解历史（JSON 数组，最近 5 条）
+    var explanationHistoryJSON: String = "[]"
 
     var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
     var knowledgePoints: [String] {
@@ -1158,10 +1205,104 @@ struct KnowledgeBaseEntry: Codable, FetchableRecord, PersistableRecord, Identifi
     // 阶段2·内容可信（v13）：映射课标节点 + AI 入库默认待核验
     var mappedNodeId: String = ""
     var verifyStatus: String = VerifyStatus.pending.rawValue
+    // S25（v17）：科目|单元|小结|标题归一化哈希，重复导入去重（旧数据为空走旧三元组校验）
+    var contentHash: String = ""
 
     var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
     var knowledgePoints: [String] {
         get { decodeKnowledgePoints(knowledgePointsJSON) }
         set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+// MARK: - S23-S25 旧备份兼容解码（新字段缺失不整包失败）
+extension AgentPageIndex {
+    enum CodingKeys: String, CodingKey {
+        case id, materialId, pageId, pageIndex, knowledgePointsJSON, summary, examplesText, updatedAt, mappedNodeIdsJSON, mapStatus
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        materialId = try c.decodeIfPresent(String.self, forKey: .materialId) ?? ""
+        pageId = try c.decodeIfPresent(String.self, forKey: .pageId) ?? ""
+        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        examplesText = try c.decodeIfPresent(String.self, forKey: .examplesText) ?? ""
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        mappedNodeIdsJSON = try c.decodeIfPresent(String.self, forKey: .mappedNodeIdsJSON) ?? "[]"
+        mapStatus = try c.decodeIfPresent(String.self, forKey: .mapStatus) ?? ""
+    }
+}
+
+extension BankQuestion {
+    enum CodingKeys: String, CodingKey {
+        case id, subjectRaw, unit, chapter, knowledgePointsJSON, difficulty, questionText, correctAnswer
+        case explanationText, methodsText, errorReasonRaw, sourceKind, sourceMaterialId, sourceMaterialTitle
+        case sourcePageId, sourcePageIndex, sourceMistakeId, contentHash, masteryRaw, intervalDays
+        case nextReviewDate, reviewCount, createdAt, updatedAt
+        case questionType, primaryNodeId, secondaryNodeIdsJSON, verifyStatus, pitfallsText, classifyState
+        case explanationHistoryJSON
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.math.rawValue
+        unit = try c.decodeIfPresent(String.self, forKey: .unit) ?? ""
+        chapter = try c.decodeIfPresent(String.self, forKey: .chapter) ?? ""
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        difficulty = try c.decodeIfPresent(Int.self, forKey: .difficulty) ?? 3
+        questionText = try c.decodeIfPresent(String.self, forKey: .questionText) ?? ""
+        correctAnswer = try c.decodeIfPresent(String.self, forKey: .correctAnswer) ?? ""
+        explanationText = try c.decodeIfPresent(String.self, forKey: .explanationText) ?? ""
+        methodsText = try c.decodeIfPresent(String.self, forKey: .methodsText) ?? ""
+        errorReasonRaw = try c.decodeIfPresent(String.self, forKey: .errorReasonRaw) ?? ""
+        sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind) ?? ""
+        sourceMaterialId = try c.decodeIfPresent(String.self, forKey: .sourceMaterialId) ?? ""
+        sourceMaterialTitle = try c.decodeIfPresent(String.self, forKey: .sourceMaterialTitle) ?? ""
+        sourcePageId = try c.decodeIfPresent(String.self, forKey: .sourcePageId) ?? ""
+        sourcePageIndex = try c.decodeIfPresent(Int.self, forKey: .sourcePageIndex) ?? 0
+        sourceMistakeId = try c.decodeIfPresent(String.self, forKey: .sourceMistakeId) ?? ""
+        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        masteryRaw = try c.decodeIfPresent(String.self, forKey: .masteryRaw) ?? MasteryStatus.notMastered.rawValue
+        intervalDays = try c.decodeIfPresent(Int.self, forKey: .intervalDays) ?? 1
+        nextReviewDate = try c.decodeIfPresent(Date.self, forKey: .nextReviewDate) ?? Date()
+        reviewCount = try c.decodeIfPresent(Int.self, forKey: .reviewCount) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        questionType = try c.decodeIfPresent(String.self, forKey: .questionType) ?? ""
+        primaryNodeId = try c.decodeIfPresent(String.self, forKey: .primaryNodeId) ?? ""
+        secondaryNodeIdsJSON = try c.decodeIfPresent(String.self, forKey: .secondaryNodeIdsJSON) ?? "[]"
+        verifyStatus = try c.decodeIfPresent(String.self, forKey: .verifyStatus) ?? VerifyStatus.pending.rawValue
+        pitfallsText = try c.decodeIfPresent(String.self, forKey: .pitfallsText) ?? ""
+        classifyState = try c.decodeIfPresent(String.self, forKey: .classifyState) ?? ""
+        explanationHistoryJSON = try c.decodeIfPresent(String.self, forKey: .explanationHistoryJSON) ?? "[]"
+    }
+}
+
+extension KnowledgeBaseEntry {
+    enum CodingKeys: String, CodingKey {
+        case id, subjectRaw, unit, section, title, content, knowledgePointsJSON
+        case sourceMaterialId, sourceMaterialTitle, sourcePageId, sourcePageIndex, createdAt, updatedAt
+        case mappedNodeId, verifyStatus, contentHash
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.math.rawValue
+        unit = try c.decodeIfPresent(String.self, forKey: .unit) ?? ""
+        section = try c.decodeIfPresent(String.self, forKey: .section) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        sourceMaterialId = try c.decodeIfPresent(String.self, forKey: .sourceMaterialId) ?? ""
+        sourceMaterialTitle = try c.decodeIfPresent(String.self, forKey: .sourceMaterialTitle) ?? ""
+        sourcePageId = try c.decodeIfPresent(String.self, forKey: .sourcePageId) ?? ""
+        sourcePageIndex = try c.decodeIfPresent(Int.self, forKey: .sourcePageIndex) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        mappedNodeId = try c.decodeIfPresent(String.self, forKey: .mappedNodeId) ?? ""
+        verifyStatus = try c.decodeIfPresent(String.self, forKey: .verifyStatus) ?? VerifyStatus.pending.rawValue
+        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
     }
 }

@@ -642,6 +642,12 @@ struct MaterialDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
+                    NavigationLink {
+                        PageMapView(materialId: materialId, materialTitle: material.title)
+                    } label: {
+                        Label("逐页知识地图", systemImage: "map")
+                            .font(.subheadline.weight(.semibold))
+                    }
                     linkCard
                     if pages.isEmpty {
                         GlassCard(radius: 18, padding: 16, level: .thin) {

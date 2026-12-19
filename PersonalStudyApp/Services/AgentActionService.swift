@@ -262,6 +262,12 @@ enum AgentActionService {
             ))
         }
 
+        let guarded = AgentActionGuard.sanitize(actions)
+        actions = guarded.kept
+        if guarded.dropped > 0 {
+            if !reply.isEmpty { reply += "\n" }
+            reply += "（动作有点多，重复或超出的 \(guarded.dropped) 个先跳过了，一次最多做 5 个。）"
+        }
         if unknownCount > 0 {
             if !reply.isEmpty { reply += "\n" }
             reply += "（有 \(unknownCount) 个动作我还不会，先跳过了。）"
@@ -602,9 +608,12 @@ enum AgentReminderService {
 
     static func refresh(database: AppDatabase) {
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+        // S13：刷新不弹权限请求；未授权/已拒绝直接清掉待发提醒，授权只在用户主动开启时请求
+        center.getNotificationSettings { settings in
             DispatchQueue.main.async {
-                guard UserDefaults.standard.agentProactiveReminder, granted else {
+                let ok = settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional
+                guard UserDefaults.standard.agentProactiveReminder, ok else {
                     removeAgentNotifications(center: center)
                     return
                 }
@@ -643,6 +652,7 @@ enum AgentReminderService {
                 let weakName = weakest?.name ?? "薄弱知识点"
                 content.body = "今天有 \(due) 道复习到期。\(weakName) 还没拿下，先啃它。"
                 content.sound = .default
+                content.userInfo = ["target": "today"]
                 var comps = DateComponents()
                 comps.hour = 7
                 comps.minute = 30
@@ -655,6 +665,7 @@ enum AgentReminderService {
                 content.title = "Sage · 薄弱提醒"
                 content.body = "「\(w.name)」已经有一阵没练了，今晚抽 10 分钟？"
                 content.sound = .default
+                content.userInfo = ["target": "today"]
                 var comps = DateComponents()
                 comps.hour = 20
                 comps.minute = 30

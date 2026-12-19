@@ -803,19 +803,54 @@ enum KnowledgeTree {
         _ = try? database.agentWrite { db in try record.insert(db) }
     }
 
-    /// 最近纠偏案例进分类提示词：让 AI 学用户的修正习惯。
-    static func correctionsPrompt(database: AppDatabase, subject: Subject, limit: Int = 5) -> String {
+    /// 纠偏案例进分类提示词（S07 相似样本检索）：同科最近 50 条里按与当前题的
+    /// 相似度+字段权重取 top limit，同分按时间新优先；无当前题文本时退回最近案例。
+    static func correctionsPrompt(database: AppDatabase, subject: Subject, limit: Int = 5,
+                                  queryText: String = "") -> String {
         let records: [CorrectionRecord] = (try? database.agentRead { db in
             try CorrectionRecord.fetchAll(
                 db,
-                sql: "SELECT * FROM correction_records WHERE subjectRaw = ? ORDER BY createdAt DESC LIMIT ?",
-                arguments: [subject.rawValue, max(1, limit)])
+                sql: "SELECT * FROM correction_records WHERE subjectRaw = ? ORDER BY createdAt DESC LIMIT 50",
+                arguments: [subject.rawValue])
         }) ?? []
         guard !records.isEmpty else { return "" }
-        let lines = records.map { record in
+        let query = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ranked: [CorrectionRecord]
+        if query.isEmpty {
+            ranked = Array(records.prefix(max(1, limit)))
+        } else {
+            ranked = Array(records.enumerated().sorted { lhs, rhs in
+                let ls = ClassifyCore.similarity(query: query, summary: lhs.element.questionSummary, field: lhs.element.field)
+                let rs = ClassifyCore.similarity(query: query, summary: rhs.element.questionSummary, field: rhs.element.field)
+                return ls != rs ? ls > rs : lhs.offset < rhs.offset
+            }.prefix(max(1, limit)).map { $0.element })
+        }
+        let lines = ranked.map { record in
             "- 题「\(record.questionSummary)」的\(record.field)：用户把「\(record.oldValue)」改成了「\(record.newValue)」"
         }
-        return "【用户最近的纠偏案例，分类时优先照此习惯】\n" + lines.joined(separator: "\n")
+        return "【用户纠偏案例（与本题最相似的在前），同类题优先照此习惯，不得覆盖用户已确认的结果】\n"
+            + lines.joined(separator: "\n")
+    }
+
+    /// S07 某实体被用户纠正过的字段集：重新分析时这些字段不得被 AI 覆盖。
+    static func correctedFields(database: AppDatabase, entityKind: String, entityId: String) -> Set<String> {
+        let fields: [String] = (try? database.agentRead { db in
+            try String.fetchAll(db, sql: """
+                SELECT DISTINCT field FROM correction_records WHERE entityKind = ? AND entityId = ?
+                """, arguments: [entityKind, entityId])
+        }) ?? []
+        return Set(fields)
+    }
+
+    /// S07 修改历史：某实体最近纠正记录（详情页展示）。
+    static func corrections(database: AppDatabase, entityKind: String, entityId: String,
+                            limit: Int = 10) -> [CorrectionRecord] {
+        (try? database.agentRead { db in
+            try CorrectionRecord.fetchAll(db, sql: """
+                SELECT * FROM correction_records WHERE entityKind = ? AND entityId = ?
+                ORDER BY createdAt DESC LIMIT ?
+                """, arguments: [entityKind, entityId, max(1, limit)])
+        }) ?? []
     }
 
     static func correctionCount(database: AppDatabase) -> Int {
@@ -835,7 +870,7 @@ enum KnowledgeTree {
             mistakes: count("SELECT COUNT(*) FROM mistakes WHERE verifyStatus = '待核验'"),
             bank: count("SELECT COUNT(*) FROM question_bank WHERE verifyStatus = '待核验'"),
             knowledge: count("SELECT COUNT(*) FROM knowledge_base WHERE verifyStatus = '待核验'"),
-            unmatched: count("SELECT COUNT(*) FROM mistakes WHERE primaryNodeId = ''")
+            unmatched: count("SELECT COUNT(*) FROM mistakes WHERE primaryNodeId = '' OR classifyState IN ('待归类', '未确定')")
                 + count("SELECT COUNT(*) FROM question_bank WHERE primaryNodeId = ''")
         )
     }
@@ -912,6 +947,134 @@ enum KnowledgeTree {
 
     static func decodeIds(_ json: String) -> [String] {
         (try? JSONDecoder().decode([String].self, from: Data(json.utf8))) ?? []
+    }
+}
+
+
+// MARK: - S06/S07/S08 核心纯函数（deepseek-v4-pro 写核心，协调者修正后整合）
+
+/// S06 分类置信度判定：置信度未标注存 0；百分数自动归一；低置信标「未确定」待用户改。
+enum ClassifyCore {
+    static let uncertainThreshold = 0.6
+
+    static func state(primaryId: String, confidence: Double?) -> (state: String, confidence: Double) {
+        var conf = confidence ?? 0
+        if conf <= 0 { conf = 0 }
+        else if conf > 1 && conf <= 100 { conf = conf / 100 }
+        else if conf > 100 { conf = 1 }
+        if primaryId.isEmpty { return ("待归类", conf) }
+        if conf > 0 && conf < uncertainThreshold { return ("未确定", conf) }
+        return ("已归类", conf)
+    }
+
+    /// S07 相似纠正检索打分：字符二元组交集（中文+字母数字）+ 字段权重。
+    static func similarity(query: String, summary: String, field: String) -> Int {
+        let common = bigrams(query).intersection(bigrams(summary)).count
+        let weight: Int
+        if field.contains("错因") || field.contains("主考点") { weight = 6 }
+        else if field.contains("科目") || field.contains("知识点") || field.contains("题型") { weight = 4 }
+        else if field.contains("难度") { weight = 2 }
+        else { weight = 0 }
+        return common * 2 + weight
+    }
+
+    private static func bigrams(_ text: String) -> Set<String> {
+        let chars = Array(text.lowercased().filter { $0.isLetter || $0.isNumber })
+        guard chars.count >= 2 else { return [] }
+        var result: Set<String> = []
+        for i in 0..<(chars.count - 1) {
+            result.insert(String(chars[i]) + String(chars[i + 1]))
+        }
+        return result
+    }
+}
+
+/// S08 变式题独立复解答案比对：宁可误判不一致（标未验证），不可误判一致。
+/// 禁止子串包含判定（旧实现 1 与 10 会误判一致）；规范化保留 - . / % 防 1.5 与 15 混淆。
+enum VariantAnswerCheck {
+    static func answersMatch(_ a: String, _ b: String) -> Bool {
+        let lightA = normalizeLight(a)
+        let lightB = normalizeLight(b)
+        let normA = normalizeFull(a)
+        let normB = normalizeFull(b)
+        if normA.isEmpty || normB.isEmpty { return false }
+        let percentA = lightA.contains("%") || lightA.contains("％")
+        let percentB = lightB.contains("%") || lightB.contains("％")
+        if percentA != percentB { return false }
+        if normA == normB { return true }
+        if let da = parseNumeric(lightA, allowPercent: percentA),
+           let db = parseNumeric(lightB, allowPercent: percentB) {
+            return abs(da - db) <= 1e-9
+        }
+        if let setA = letterSet(normA), let setB = letterSet(normB) {
+            return setA == setB
+        }
+        return false
+    }
+
+    /// 题干规范化：判断变式题与原题是否只是格式不同、内容完全相同。
+    static func normalizedQuestion(_ text: String) -> String {
+        String(text.lowercased().filter { $0.isLetter || $0.isNumber })
+    }
+
+    private static func normalizeLight(_ s: String) -> String {
+        var t = String(s.lowercased().filter { !$0.isWhitespace })
+        t = t.replacingOccurrences(of: "\\", with: "")
+        t = t.replacingOccurrences(of: "$", with: "")
+        let prefixes = ["答案是", "答案：", "答案:", "答案", "x=", "y=", "x＝", "y＝"]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in prefixes where t.hasPrefix(prefix) {
+                t = String(t.dropFirst(prefix.count))
+                changed = true
+            }
+        }
+        return t
+    }
+
+    private static func normalizeFull(_ s: String) -> String {
+        // 保留负号/小数点/分数线/百分号，避免 1.5=15、-2=2、1/2=12 误判
+        String(normalizeLight(s).filter {
+            $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." || $0 == "/" || $0 == "%" || $0 == "％"
+        })
+    }
+
+    private static func parseNumeric(_ s: String, allowPercent: Bool) -> Double? {
+        var cleaned = ""
+        for ch in s {
+            if ch == "%" || ch == "％" {
+                if allowPercent { continue }
+                return nil
+            }
+            if ch.isNumber || ch == "." || ch == "/" || ch == "-" || ch == "+" {
+                cleaned.append(ch)
+            } else if ch.isPunctuation || ch.isSymbol {
+                continue
+            } else {
+                return nil
+            }
+        }
+        if cleaned.isEmpty { return nil }
+        let parts = cleaned.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.count > 2 { return nil }
+        if parts.count == 2 {
+            guard let numerator = Double(String(parts[0])),
+                  let denominator = Double(String(parts[1])), denominator != 0 else { return nil }
+            return numerator / denominator
+        }
+        return Double(cleaned)
+    }
+
+    private static func letterSet(_ s: String) -> Set<Character>? {
+        guard s.count >= 1, s.count <= 4 else { return nil }
+        var set: Set<Character> = []
+        for ch in s {
+            guard ch == "a" || ch == "b" || ch == "c" || ch == "d" else { return nil }
+            set.insert(ch)
+        }
+        // AAB 与 AB 不视为同一组选项
+        return set.count == s.count ? set : nil
     }
 }
 

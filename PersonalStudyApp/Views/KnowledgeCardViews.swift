@@ -246,6 +246,9 @@ struct KnowledgeCardDetailView: View {
     @State private var isDeleteAlertPresented = false
     @State private var errorMessage: String?
     @State private var assessmentMessage: String?
+    // S05 本页只评一次：连点不重复落库（退出重进可再评）
+    @State private var hasAssessed = false
+    @State private var reviewToken = UUID().uuidString
 
     init(cardId: String, initialCard: KnowledgeCard) {
         self.cardId = cardId
@@ -548,6 +551,8 @@ struct KnowledgeCardDetailView: View {
             )
         }
         .buttonStyle(PressableButtonStyle())
+        .disabled(hasAssessed)
+        .opacity(hasAssessed ? 0.45 : 1)
     }
 
     // MARK: 操作
@@ -632,8 +637,10 @@ struct KnowledgeCardDetailView: View {
     }
 
     private func assess(_ result: ReviewResult) {
+        guard !hasAssessed else { return }
         do {
-            let updated = try database.applyCardReview(cardId: card.id, result: result)
+            let updated = try database.applyCardReview(cardId: card.id, result: result, reviewToken: reviewToken)
+            hasAssessed = true
             database.bumpDataVersion()
             let hint = FSRSScheduler.difficultyHint(difficulty: updated.fsrsDifficulty)
             withAnimation(AppTheme.standardSpring) {

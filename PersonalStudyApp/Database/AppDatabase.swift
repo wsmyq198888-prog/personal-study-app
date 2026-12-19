@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 13
+    static let schemaVersion = 17
 
     init() {
         do {
@@ -650,6 +650,64 @@ final class AppDatabase: ObservableObject {
             }
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_mistakes_verify ON mistakes(verifyStatus, primaryNodeId)")
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_bank_verify ON question_bank(verifyStatus, primaryNodeId)")
+        }
+
+        migrator.registerMigration("v14") { db in
+            // S06/S07/S08：分类置信度、自定义错因、错因确认状态、变式母题关联与验证状态。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份；旧数据默认值兼容。
+            try db.alter(table: "mistakes") { t in
+                t.add(column: "classifyConfidence", .double).notNull().defaults(to: 0)
+                t.add(column: "customErrorReason", .text).notNull().defaults(to: "")
+                t.add(column: "errorReasonState", .text).notNull().defaults(to: "")
+                t.add(column: "parentMistakeId", .text).notNull().defaults(to: "")
+                t.add(column: "variantState", .text).notNull().defaults(to: "")
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_mistakes_parent ON mistakes(parentMistakeId)")
+        }
+
+        migrator.registerMigration("v15") { db in
+            // S14-S16：费用账本字段（上下文分组/费用状态/线路/缓存可确认）。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份；旧数据默认值兼容。
+            try db.alter(table: "ai_usage_logs") { t in
+                t.add(column: "contextId", .text).notNull().defaults(to: "")
+                t.add(column: "costState", .text).notNull().defaults(to: "")
+                t.add(column: "endpointName", .text).notNull().defaults(to: "")
+                t.add(column: "cachedKnown", .boolean).notNull().defaults(to: false)
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_ai_usage_context ON ai_usage_logs(contextId)")
+        }
+
+        migrator.registerMigration("v16") { db in
+            // S20/S21：逐页建库状态持久化（断点续跑/失败页清单/整本覆盖率）。
+            // 派生状态不进备份；备份导入时清空，避免与恢复后数据对不上而误跳页。
+            try db.create(table: "bank_page_states") { t in
+                t.column("materialId", .text).notNull()
+                t.column("pageId", .text).notNull()
+                t.column("pageIndex", .integer).notNull().defaults(to: 0)
+                t.column("status", .text).notNull().defaults(to: "pending")
+                t.column("fingerprint", .text).notNull().defaults(to: "")
+                t.column("questionsAdded", .integer).notNull().defaults(to: 0)
+                t.column("knowledgeAdded", .integer).notNull().defaults(to: 0)
+                t.column("lastError", .text).notNull().defaults(to: "")
+                t.column("attemptCount", .integer).notNull().defaults(to: 0)
+                t.column("updatedAt", .datetime)
+                t.primaryKey(["materialId", "pageId"])
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_bank_page_states_material ON bank_page_states(materialId, pageIndex)")
+        }
+
+        migrator.registerMigration("v17") { db in
+            // S23/S24/S25：逐页地图状态、详解历史、知识库去重哈希。旧数据默认值兼容。
+            try db.alter(table: "agent_page_index") { t in
+                t.add(column: "mapStatus", .text).notNull().defaults(to: "")
+            }
+            try db.alter(table: "question_bank") { t in
+                t.add(column: "explanationHistoryJSON", .text).notNull().defaults(to: "[]")
+            }
+            try db.alter(table: "knowledge_base") { t in
+                t.add(column: "contentHash", .text).notNull().defaults(to: "")
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_knowledge_base_hash ON knowledge_base(contentHash)")
         }
 
         try migrator.migrate(pool)

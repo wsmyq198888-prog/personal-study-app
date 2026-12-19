@@ -1678,11 +1678,7 @@ struct ExamSplitView: View {
                 mistake.classifyState = localMatch.primary.isEmpty ? "待归类" : "已归类"
                 mistake.verifyStatus = VerifyStatus.pending.rawValue
                 mistake.intervalDays = 1
-                mistake.nextReviewDate = Calendar.current.date(
-                    byAdding: .day,
-                    value: 1,
-                    to: Date()
-                ) ?? Date().addingTimeInterval(86400)
+                mistake.nextReviewDate = Calendar.current.startOfDay(for: Date()) // S05 今天入复习计划
 
                 try database.saveMistake(mistake)
                 successCount += 1

@@ -7,6 +7,7 @@ struct KnowledgePointsView: View {
 
     @State private var selectedSubject: Subject?
     @State private var stats: [KnowledgePointStat] = []
+    @State private var overview: MasteryOverview?
 
     var body: some View {
         NavigationStack {
@@ -17,6 +18,7 @@ struct KnowledgePointsView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         subjectFilter
+                        overviewCard
 
                         if stats.isEmpty {
                             EmptyStateView(
@@ -48,6 +50,33 @@ struct KnowledgePointsView: View {
         }
         .onChange(of: selectedSubject?.rawValue) { _, _ in
             reload()
+        }
+    }
+
+    @ViewBuilder
+    private var overviewCard: some View {
+        if let overview {
+            GlassCard(radius: 18, padding: 16, level: .regular) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("掌握度总览（S12）").font(.headline)
+                    Text("已确认 \(overview.confirmedTotal) 道 · 已掌握 \(overview.mastered)（\(Int((overview.masteryRate * 100).rounded()))%）· 复习中 \(overview.reviewing) · 未掌握 \(overview.notMastered)")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Text("待核验 \(overview.pendingVerify) · 未验证变式 \(overview.unverifiedVariant)（均不计入掌握率）· 知识卡 \(overview.cardTotal) 张（已掌握 \(overview.cardMastered)、到期 \(overview.cardDue)）")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("近7天复习 \(overview.reviewTotal7d) 次：独立做对 \(overview.reviewIndependent7d) · 提示后 \(overview.reviewHinted7d) · 做错 \(overview.reviewWrong7d)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(overview.subjects.filter { $0.confirmedTotal > 0 || $0.cardTotal > 0 }) { subject in
+                        HStack(spacing: 8) {
+                            Text(subject.subjectRaw).font(.caption.weight(.semibold))
+                            Text("掌握 \(subject.mastered)/\(subject.confirmedTotal)（\(Int((subject.masteryRate * 100).rounded()))%）")
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            Spacer()
+                            Text("卡到期 \(subject.cardDue)").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
@@ -168,7 +197,7 @@ struct KnowledgePointsView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text("未掌握 \(stat.notMasteredCount)/\(max(stat.mistakeCount, stat.notMasteredCount)) 道")
+                        Text("未掌握 \(stat.notMasteredCount)/\(stat.confirmedCount) 道 · 掌握率 \(Int((stat.masteryRate * 100).rounded()))%")
                         Text("主要错因：\(kpErrorReasonText(stat.topErrorReasonRaw) ?? "暂无")")
                     }
                     .font(.caption)
@@ -196,9 +225,12 @@ struct KnowledgePointsView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Label("\(stat.mistakeCount) 错题", systemImage: "doc.text")
+                    Label("\(stat.confirmedCount) 已确认错题", systemImage: "doc.text")
                     Text("未掌握 \(stat.notMasteredCount)")
-                    Text("知识卡 \(stat.cardCount)")
+                    Text("掌握率 \(Int((stat.masteryRate * 100).rounded()))%")
+                    Text("知识卡 \(stat.cardCount)（到期 \(stat.cardDueCount)）")
+                    if stat.pendingVerifyCount > 0 { Text("待核验 \(stat.pendingVerifyCount)") }
+                    if stat.unverifiedVariantCount > 0 { Text("未验证变式 \(stat.unverifiedVariantCount)") }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -253,6 +285,7 @@ struct KnowledgePointsView: View {
 
     private func reload() {
         stats = database.knowledgePointStats(subject: selectedSubject)
+        overview = database.masteryOverview()
     }
 }
 
@@ -369,10 +402,10 @@ struct KnowledgePointDetailView: View {
                     ],
                     spacing: 12
                 ) {
-                    statItem(title: "错题总数", value: "\(stat.mistakeCount)", icon: "doc.text")
+                    statItem(title: "已确认错题", value: "\(stat.confirmedCount)", icon: "doc.text")
                     statItem(title: "未掌握", value: "\(stat.notMasteredCount)", icon: "exclamationmark.triangle")
                     statItem(title: "累计做错", value: "\(stat.totalWrongCount)", icon: "chart.bar.xaxis")
-                    statItem(title: "知识卡", value: "\(stat.cardCount)", icon: "rectangle.on.rectangle")
+                    statItem(title: "知识卡（到期\(stat.cardDueCount)）", value: "\(stat.cardCount)", icon: "rectangle.on.rectangle")
                 }
 
                 Divider()
@@ -726,7 +759,8 @@ struct KnowledgePointDetailView: View {
     }
 
     private var redoSortedMistakes: [Mistake] {
-        mistakes.sorted { lhs, rhs in
+        // S10：未验证变式不进专项重做（正式复习），确认后自动放行
+        mistakes.filter { $0.variantState != "未验证" }.sorted { lhs, rhs in
             let leftPriority = kpMasteryPriority(lhs.mastery)
             let rightPriority = kpMasteryPriority(rhs.mastery)
 

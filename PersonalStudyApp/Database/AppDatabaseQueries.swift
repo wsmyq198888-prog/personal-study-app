@@ -11,7 +11,7 @@ extension AppDatabase {
 
             var stats = TodayStats()
             // 阶段3：今日任务 = 到期错题 + 到期知识点卡
-            let dueMistakes = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
+            let dueMistakes = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ? AND variantState != '未验证'", arguments: [tomorrowStart])) ?? 0
             let dueCards = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_cards WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
             stats.dueCount = dueMistakes + dueCards
             stats.mistakeTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes")) ?? 0
@@ -22,6 +22,21 @@ extension AppDatabase {
             stats.reviewedTodayCount = reviewedMistakes + reviewedCards
             return stats
         }) ?? TodayStats()
+    }
+
+    /// S12 掌握度统计：与原始记录同源对账（待核验/未验证变式单列，不进掌握率分母）。
+    func masteryOverview() -> MasteryOverview {
+        guard let dbWriter else { return MasteryAggregator.overview(mistakes: [], cards: [], reviewResultRaws7d: []) }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let weekStart = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+        return (try? dbWriter.read { db -> MasteryOverview in
+            let mistakes = try Mistake.fetchAll(db)
+            let cards = try KnowledgeCard.fetchAll(db)
+            let raws = try String.fetchAll(db, sql: "SELECT resultRaw FROM review_logs WHERE reviewedAt >= ? UNION ALL SELECT resultRaw FROM knowledge_card_review_logs WHERE reviewedAt >= ?",
+                                           arguments: [weekStart, weekStart])
+            return MasteryAggregator.overview(mistakes: mistakes, cards: cards, reviewResultRaws7d: raws)
+        }) ?? MasteryAggregator.overview(mistakes: [], cards: [], reviewResultRaws7d: [])
     }
 
     func subjectMaterialCounts() -> [String: Int] {
@@ -64,25 +79,16 @@ extension AppDatabase {
 
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !q.isEmpty {
-            let like = "%\(q)%"
+            let like = BankBuildCore.likePattern(q) // S22 %/_ 按字面搜，不当通配符
             if q.count >= 3 {
                 let escaped = q.replacingOccurrences(of: "\"", with: "\"\"")
                 let pattern = "\"\(escaped)\""
-                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR tagsJSON LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE id IN (SELECT pageId FROM material_pages_fts WHERE material_pages_fts MATCH ?)))"
-                args.append(like)
-                args.append(like)
-                args.append(like)
-                args.append(like)
+                sql += " AND (title LIKE ? ESCAPE '\\' OR chapter LIKE ? ESCAPE '\\' OR grade LIKE ? ESCAPE '\\' OR sourceType LIKE ? ESCAPE '\\' OR tagsJSON LIKE ? ESCAPE '\\' OR id IN (SELECT materialId FROM material_pages WHERE id IN (SELECT pageId FROM material_pages_fts WHERE material_pages_fts MATCH ?)))"
+                args.append(like); args.append(like); args.append(like); args.append(like); args.append(like)
                 args.append(pattern)
             } else {
-                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR tagsJSON LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE ocrText LIKE ? OR correctedText LIKE ? OR latexText LIKE ?))"
-                args.append(like)
-                args.append(like)
-                args.append(like)
-                args.append(like)
-                args.append(like)
-                args.append(like)
-                args.append(like)
+                sql += " AND (title LIKE ? ESCAPE '\\' OR chapter LIKE ? ESCAPE '\\' OR grade LIKE ? ESCAPE '\\' OR sourceType LIKE ? ESCAPE '\\' OR tagsJSON LIKE ? ESCAPE '\\' OR id IN (SELECT materialId FROM material_pages WHERE ocrText LIKE ? ESCAPE '\\' OR correctedText LIKE ? ESCAPE '\\' OR latexText LIKE ? ESCAPE '\\'))"
+                for _ in 0..<8 { args.append(like) }
             }
         }
 
@@ -90,6 +96,54 @@ extension AppDatabase {
         return (try? dbWriter.read { db in
             try Material.fetchAll(db, sql: sql, arguments: StatementArguments(args))
         }) ?? []
+    }
+
+    /// S22 页级搜索命中：定位到具体资料+页码，片段与原文对账（高亮段=原文子串）。
+    struct PageSearchHit: Identifiable {
+        var id: String { "\(material.id)-\(pageIndex)" }
+        let material: Material
+        let pageIndex: Int
+        let bodyText: String
+    }
+
+    func searchPageHits(subject: Subject?, query rawQuery: String, limit: Int = 50) -> [PageSearchHit] {
+        let q = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, let dbWriter else { return [] }
+        let like = BankBuildCore.likePattern(q)
+        var sql = """
+            SELECT p.materialId AS mid, p.pageIndex AS idx, p.ocrText AS ocr,
+                   p.correctedText AS corrected, p.latexText AS latex
+            FROM material_pages p JOIN materials m ON m.id = p.materialId
+            WHERE (p.ocrText LIKE ? ESCAPE '\\' OR p.correctedText LIKE ? ESCAPE '\\'
+                   OR p.latexText LIKE ? ESCAPE '\\' OR m.title LIKE ? ESCAPE '\\'
+                   OR m.chapter LIKE ? ESCAPE '\\' OR m.sourceType LIKE ? ESCAPE '\\')
+            """
+        var args: [DatabaseValueConvertible] = [like, like, like, like, like, like]
+        if let subject {
+            sql += " AND m.subjectRaw = ?"
+            args.append(subject.rawValue)
+        }
+        sql += " ORDER BY m.updatedAt DESC, p.pageIndex ASC LIMIT ?"
+        args.append(max(1, limit))
+        let rows = (try? dbWriter.read { db in
+            try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
+        }) ?? []
+        let materialsById = Dictionary(uniqueKeysWithValues:
+            fetchMaterials(subject: subject, searchText: "").map { ($0.id, $0) })
+        return rows.compactMap { row in
+            let mid: String = (row["mid"] as String?) ?? ""
+            guard let material = materialsById[mid] else { return nil }
+            let corrected: String = (row["corrected"] as String?) ?? ""
+            let ocr: String = (row["ocr"] as String?) ?? ""
+            let latex: String = (row["latex"] as String?) ?? ""
+            // 片段取真正含关键词的那份文本，保证高亮与原文对得上
+            let body = [corrected, ocr, latex].first {
+                $0.range(of: q, options: .caseInsensitive) != nil
+            } ?? [corrected, ocr, latex].first { !$0.isEmpty } ?? material.title
+            return PageSearchHit(material: material,
+                                 pageIndex: (row["idx"] as Int?) ?? 0,
+                                 bodyText: body)
+        }
     }
 
     func pageCount(materialId: String) -> Int {
@@ -121,7 +175,7 @@ extension AppDatabase {
             let calendar = Calendar.current
             let todayStart = calendar.startOfDay(for: Date())
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
-            sql += " AND nextReviewDate < ?"
+            sql += " AND nextReviewDate < ? AND variantState != '未验证'"
             args.append(tomorrowStart)
         }
 
@@ -157,18 +211,32 @@ extension AppDatabase {
 
     // MARK: - 错题本（第3步）
 
+    /// S05 新错题自动入复习计划：从未复习过的新题到期日对齐今天零点，
+    /// 保存后今天页立刻可见、可开始复习（各录入入口统一走这里，不再各设明天）。
+    /// 已复习过的记录（如恢复/迁移路径）不改到期日。
+    private func enrolledForToday(_ mistake: Mistake) -> Mistake {
+        var m = mistake
+        // S08：未验证变式题不进正式复习（待审核），确认后由 confirmMistake 放行入队
+        if m.reviewCount == 0 && m.lastReviewDate == nil && m.variantState != "未验证" {
+            m.nextReviewDate = Calendar.current.startOfDay(for: Date())
+        }
+        return m
+    }
+
     func saveMistake(_ mistake: Mistake) throws {
-        try write { db in try mistake.insert(db) }
+        let enrolled = enrolledForToday(mistake)
+        try write { db in try enrolled.insert(db) }
     }
 
     /// S02 幂等保存：同一草稿 id 重复点保存/失败重试只入库一次。
     /// 单事务内按主键查存（主键唯一键兜底），已存在返回 false 不覆盖、不重复。
     func saveMistakeIdempotent(_ mistake: Mistake) throws -> Bool {
+        let enrolled = enrolledForToday(mistake)
         try write { db in
-            if try Mistake.fetchOne(db, key: mistake.id) != nil {
+            if try Mistake.fetchOne(db, key: enrolled.id) != nil {
                 return false
             }
-            try mistake.insert(db)
+            try enrolled.insert(db)
             return true
         }
     }
@@ -205,10 +273,23 @@ extension AppDatabase {
     /// 记录一次重做自评，FSRS-6 按记忆状态排下次复习（难题加密、易题拉长）。
     /// 三档映射：做错=again / 提示后做对=hard / 独立做对=good。
     /// FSRS 计算失败时兜底明天再复习，复习记录照常落库，绝不丢。
-    func applyReview(mistakeId: String, result: ReviewResult, timeSeconds: Int) throws -> Mistake {
+    func applyReview(mistakeId: String, result: ReviewResult, timeSeconds: Int, reviewToken: String? = nil) throws -> Mistake {
         try write { db in
             guard var mistake = try Mistake.fetchOne(db, key: mistakeId) else {
                 throw NSError(domain: "AppDatabase", code: 3, userInfo: [NSLocalizedDescriptionKey: "错题不存在，可能已被删除"])
+            }
+            // S05 幂等：同一评分 token 已落库（快速连点/重试）直接返回现状，
+            // 不重复插历史、不重复推进 FSRS/reviewCount。token 即日志主键。
+            var logId = UUID().uuidString
+            if let reviewToken, !reviewToken.isEmpty {
+                if let existing = try ReviewLog.fetchOne(db, key: reviewToken) {
+                    if existing.mistakeId == mistakeId {
+                        return mistake
+                    }
+                    // token 被别的题占用（视图复用等异常）：换新日志 id，不让主键冲突吞掉本次评分
+                } else {
+                    logId = reviewToken
+                }
             }
             let now = Date()
             let calendar = Calendar.current
@@ -226,6 +307,7 @@ extension AppDatabase {
                                                        result: result).rawValue
 
             var log = ReviewLog()
+            log.id = logId
             log.mistakeId = mistakeId
             log.reviewedAt = now
             log.resultRaw = result.rawValue
@@ -274,10 +356,22 @@ extension AppDatabase {
     }
 
     /// 知识卡自评，同样走 FSRS-6 调度并记复习日志。
-    func applyCardReview(cardId: String, result: ReviewResult) throws -> KnowledgeCard {
+    func applyCardReview(cardId: String, result: ReviewResult, reviewToken: String? = nil) throws -> KnowledgeCard {
         try write { db in
             guard var card = try KnowledgeCard.fetchOne(db, key: cardId) else {
                 throw NSError(domain: "AppDatabase", code: 4, userInfo: [NSLocalizedDescriptionKey: "知识卡不存在，可能已被删除"])
+            }
+            // S05 幂等：同 applyReview，token 已落库不重复评分
+            var logId = UUID().uuidString
+            if let reviewToken, !reviewToken.isEmpty {
+                if let existing = try KnowledgeCardReviewLog.fetchOne(db, key: reviewToken) {
+                    if existing.cardId == cardId {
+                        return card
+                    }
+                    // token 被别的卡占用：换新日志 id，不让主键冲突吞掉本次评分
+                } else {
+                    logId = reviewToken
+                }
             }
             let now = Date()
             let calendar = Calendar.current
@@ -298,6 +392,7 @@ extension AppDatabase {
             try card.update(db)
 
             var log = KnowledgeCardReviewLog()
+            log.id = logId
             log.cardId = cardId
             log.reviewedAt = now
             log.resultRaw = result.rawValue
@@ -389,7 +484,7 @@ extension AppDatabase {
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return (try? dbWriter.read { db in
-            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes WHERE nextReviewDate < ? ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
+            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes WHERE nextReviewDate < ? AND variantState != '未验证' ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
                                  arguments: [tomorrowStart])
         }) ?? []
     }
@@ -413,7 +508,7 @@ extension AppDatabase {
         let todayStart = calendar.startOfDay(for: Date())
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         return (try? dbWriter.read { db -> [String: Int] in
-            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM (SELECT subjectRaw FROM mistakes WHERE nextReviewDate < ? UNION ALL SELECT subjectRaw FROM knowledge_cards WHERE nextReviewDate < ?) GROUP BY subjectRaw",
+            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM (SELECT subjectRaw FROM mistakes WHERE nextReviewDate < ? AND variantState != '未验证' UNION ALL SELECT subjectRaw FROM knowledge_cards WHERE nextReviewDate < ?) GROUP BY subjectRaw",
                                         arguments: [tomorrowStart, tomorrowStart])
             var result: [String: Int] = [:]
             for row in rows {
@@ -445,9 +540,39 @@ extension AppDatabase {
         let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
         let dayAfterStart = calendar.date(byAdding: .day, value: 2, to: todayStart) ?? todayStart.addingTimeInterval(172_800)
         return (try? dbWriter.read { db in
-            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (SELECT nextReviewDate FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ? UNION ALL SELECT nextReviewDate FROM knowledge_cards WHERE nextReviewDate >= ? AND nextReviewDate < ?)",
+            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM (SELECT nextReviewDate FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ? AND variantState != '未验证' UNION ALL SELECT nextReviewDate FROM knowledge_cards WHERE nextReviewDate >= ? AND nextReviewDate < ?)",
                               arguments: [tomorrowStart, dayAfterStart, tomorrowStart, dayAfterStart])) ?? 0
         }) ?? 0
+    }
+
+    /// S05 今天已评分结果（key "m:<id>"/"c:<id>"，取今天最新一次）。
+    /// 会话恢复时用它识别「强退前已落库但会话进度没存上」的项，跳过不重评，
+    /// 保证重启状态不回退、历史不重复。
+    func todayReviewResults() -> [String: ReviewResult] {
+        guard let dbWriter else { return [:] }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        return (try? dbWriter.read { db -> [String: ReviewResult] in
+            var results: [String: ReviewResult] = [:]
+            let mistakeRows = try Row.fetchAll(db, sql: "SELECT mistakeId, resultRaw FROM review_logs WHERE reviewedAt >= ? AND reviewedAt < ? ORDER BY reviewedAt ASC",
+                                               arguments: [todayStart, tomorrowStart])
+            for row in mistakeRows {
+                guard let mistakeId = row["mistakeId"] as String?,
+                      let raw = row["resultRaw"] as String?,
+                      let result = ReviewResult(rawValue: raw) else { continue }
+                results["m:" + mistakeId] = result
+            }
+            let cardRows = try Row.fetchAll(db, sql: "SELECT cardId, resultRaw FROM knowledge_card_review_logs WHERE reviewedAt >= ? AND reviewedAt < ? ORDER BY reviewedAt ASC",
+                                            arguments: [todayStart, tomorrowStart])
+            for row in cardRows {
+                guard let cardId = row["cardId"] as String?,
+                      let raw = row["resultRaw"] as String?,
+                      let result = ReviewResult(rawValue: raw) else { continue }
+                results["c:" + cardId] = result
+            }
+            return results
+        }) ?? [:]
     }
 
     /// 连续复习天数：复习日志与打卡表取并集，今天没复习则从昨天往前数

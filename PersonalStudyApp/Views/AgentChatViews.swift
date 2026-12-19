@@ -79,21 +79,10 @@ struct AgentBriefingCard: View {
                     }
 
                     if let p = profile {
-                        if p.reviewedToday > 0 {
-                            bullet(
-                                icon: "checkmark.circle.fill",
-                                text: dueCount > 0
-                                    ? "昨天复习了 \(p.reviewedToday) 道，还有 \(dueCount) 道等着，继续。"
-                                    : "昨天复习了 \(p.reviewedToday) 道，今天已经清空。"
-                            )
-                        } else {
-                            bullet(
-                                icon: "leaf.fill",
-                                text: dueCount > 0
-                                    ? "昨天没怎么复习，今天有 \(dueCount) 道堆着要还。"
-                                    : "昨天没怎么复习，今天先从一道热身吧。"
-                            )
-                        }
+                        bullet(
+                            icon: p.reviewedToday > 0 ? "checkmark.circle.fill" : "leaf.fill",
+                            text: AgentBriefingCore.reviewedLine(reviewedToday: p.reviewedToday, dueCount: dueCount)
+                        )
                     }
                 }
 

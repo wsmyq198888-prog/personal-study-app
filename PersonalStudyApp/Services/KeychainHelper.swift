@@ -89,4 +89,12 @@ enum AISettingsKeys {
     static let cachedModelsByBase = "ai_cached_models_by_base_v1"
     static let cachedModelsAtByBase = "ai_cached_models_at_by_base_v1"
     static let lastUsedEndpointId = "ai_last_used_endpoint_id"
+    // S14-S16：视觉模型槽/手动指定线路/四级预算/余额记录
+    static let visionModelName = "ai_vision_model_name"
+    static let preferredEndpointId = "ai_preferred_endpoint_id"
+    static let perRequestBudgetCredits = "ai_per_request_budget_credits"
+    static let dailyBudgetCredits = "ai_daily_budget_credits"
+    static let bookBudgetCredits = "ai_book_budget_credits"
+    static let balanceRecordCredits = "ai_balance_record_credits"
+    static let balanceRecordAt = "ai_balance_record_at"
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 
 extension Notification.Name {
     static let pendingImportFile = Notification.Name("pendingImportFile")
@@ -7,6 +8,10 @@ extension Notification.Name {
 @main
 struct PersonalStudyApp: App {
     @StateObject private var database = AppDatabase()
+
+    init() {
+        UNUserNotificationCenter.current().delegate = SageNotificationDelegate.shared
+    }
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
