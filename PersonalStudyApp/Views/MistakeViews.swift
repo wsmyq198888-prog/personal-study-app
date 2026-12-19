@@ -1019,6 +1019,9 @@ struct MistakeDetailView: View {
 
 struct MistakeRedoView: View {
     private let mistake: Mistake
+    private let embedded: Bool
+    private let finishTitle: String
+    private let onAssessed: ((ReviewResult, Mistake) -> Void)?
     private let onFinished: () -> Void
 
     @EnvironmentObject private var database: AppDatabase
@@ -1035,16 +1038,71 @@ struct MistakeRedoView: View {
     @State private var errorMessage: String? = nil
     @State private var showError = false
 
-    init(mistake: Mistake, onFinished: @escaping () -> Void) {
+    init(mistake: Mistake,
+         embedded: Bool = false,
+         finishTitle: String = "完成",
+         onAssessed: ((ReviewResult, Mistake) -> Void)? = nil,
+         onFinished: @escaping () -> Void) {
         self.mistake = mistake
+        self.embedded = embedded
+        self.finishTitle = finishTitle
+        self.onAssessed = onAssessed
         self.onFinished = onFinished
         _mode = State(initialValue: mistake.imagePath.isEmpty ? 1 : 0)
     }
 
     var body: some View {
-        NavigationStack {
+        if embedded {
+            redoContent
+                .alert("出错了", isPresented: $showError) {
+                    Button("好", role: .cancel) { errorMessage = nil }
+                } message: {
+                    Text(errorMessage ?? "")
+                }
+        } else {
+            NavigationStack {
+                redoContent
+                    .navigationTitle("重做")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            if !submitted {
+                                Button("取消") {
+                                    dismiss()
+                                }
+                            }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            TimelineView(.periodic(from: Date(), by: 1)) { context in
+                                Text("\(mistakeDisplaySeconds(at: context.date))秒")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .alert("出错了", isPresented: $showError) {
+                        Button("好", role: .cancel) { errorMessage = nil }
+                    } message: {
+                        Text(errorMessage ?? "")
+                    }
+            }
+        }
+    }
+
+    private var redoContent: some View {
             ScrollView {
                 VStack(spacing: 16) {
+                    if embedded {
+                        HStack {
+                            Spacer()
+                            TimelineView(.periodic(from: Date(), by: 1)) { context in
+                                Label("\(mistakeDisplaySeconds(at: context.date))秒", systemImage: "timer")
+                                    .font(.footnote.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
                     mistakeRedoQuestionCard
 
                     if !revealed {
@@ -1064,30 +1122,6 @@ struct MistakeRedoView: View {
                 .padding(16)
             }
             .background(AuroraBackground())
-            .navigationTitle("重做")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if !submitted {
-                        Button("取消") {
-                            dismiss()
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    TimelineView(.periodic(from: Date(), by: 1)) { context in
-                        Text("\(mistakeDisplaySeconds(at: context.date))秒")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .alert("出错了", isPresented: $showError) {
-                Button("好", role: .cancel) { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "")
-            }
-        }
     }
 
     // MARK: - Cards
@@ -1222,10 +1256,12 @@ struct MistakeRedoView: View {
 
     private var mistakeFinishButton: some View {
         Button {
-            dismiss()
+            if !embedded {
+                dismiss()
+            }
             onFinished()
         } label: {
-            Text("完成")
+            Text(finishTitle)
                 .font(.headline)
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
@@ -1265,6 +1301,7 @@ struct MistakeRedoView: View {
             resultMistake = updated
             submitted = true
             database.bumpDataVersion()
+            onAssessed?(result, updated)
         } catch {
             errorMessage = error.localizedDescription
             showError = true

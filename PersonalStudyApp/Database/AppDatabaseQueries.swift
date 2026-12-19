@@ -206,6 +206,21 @@ extension AppDatabase {
             log.timeSeconds = max(0, timeSeconds)
             try log.insert(db)
 
+            // 接通打卡表：当天有复习就记一行，分钟数累加
+            let todayStart = calendar.startOfDay(for: now)
+            let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+            let minutes = max(1, Int((Double(max(0, timeSeconds)) / 60.0).rounded()))
+            if var checkIn = try CheckIn.fetchOne(db, sql: "SELECT * FROM check_ins WHERE date >= ? AND date < ? ORDER BY date ASC LIMIT 1",
+                                                  arguments: [todayStart, tomorrowStart]) {
+                checkIn.minutes += minutes
+                try checkIn.update(db)
+            } else {
+                var checkIn = CheckIn()
+                checkIn.date = todayStart
+                checkIn.minutes = minutes
+                try checkIn.insert(db)
+            }
+
             mistake.reviewCount += 1
             mistake.totalTimeSeconds += max(0, timeSeconds)
             mistake.lastReviewDate = now
@@ -318,5 +333,98 @@ extension AppDatabase {
             try db.execute(sql: "DELETE FROM materials WHERE id = ?", arguments: [id])
             return files
         }
+    }
+
+    // MARK: - 每日复习（第5步）
+
+    /// 全部到期未掌握错题，按到期日、科目排序
+    func dueMistakes() -> [Mistake] {
+        guard let dbWriter else { return [] }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        return (try? dbWriter.read { db in
+            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ? ORDER BY nextReviewDate ASC, subjectRaw ASC, createdAt ASC",
+                                 arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+        }) ?? []
+    }
+
+    /// 六科待复习分布（subjectRaw -> 数量）
+    func dueCountsBySubject() -> [String: Int] {
+        guard let dbWriter else { return [:] }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        return (try? dbWriter.read { db -> [String: Int] in
+            let rows = try Row.fetchAll(db, sql: "SELECT subjectRaw, COUNT(*) AS c FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ? GROUP BY subjectRaw",
+                                        arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+            var result: [String: Int] = [:]
+            for row in rows {
+                if let subject = row["subjectRaw"] as String? {
+                    result[subject] = (row["c"] as Int?) ?? 0
+                }
+            }
+            return result
+        }) ?? [:]
+    }
+
+    /// 下一次复习日期（明天及以后最近的未掌握错题到期日），无则 nil
+    func nextUpcomingReviewDate() -> Date? {
+        guard let dbWriter else { return nil }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        return try? dbWriter.read { db in
+            try Date.fetchOne(db, sql: "SELECT MIN(nextReviewDate) FROM mistakes WHERE nextReviewDate >= ? AND masteryRaw <> ?",
+                              arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])
+        } ?? nil
+    }
+
+    /// 明天到期数量
+    func tomorrowDueCount() -> Int {
+        guard let dbWriter else { return 0 }
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        let dayAfterStart = calendar.date(byAdding: .day, value: 2, to: todayStart) ?? todayStart.addingTimeInterval(172_800)
+        return (try? dbWriter.read { db in
+            (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate >= ? AND nextReviewDate < ? AND masteryRaw <> ?",
+                              arguments: [tomorrowStart, dayAfterStart, MasteryStatus.mastered.rawValue])) ?? 0
+        }) ?? 0
+    }
+
+    /// 连续复习天数：复习日志与打卡表取并集，今天没复习则从昨天往前数
+    func streakDays() -> Int {
+        guard let dbWriter else { return 0 }
+        let calendar = Calendar.current
+        let days: Set<Date> = (try? dbWriter.read { db -> Set<Date> in
+            var result = Set<Date>()
+            let logDates = try Date.fetchAll(db, sql: "SELECT reviewedAt FROM review_logs")
+            for date in logDates { result.insert(calendar.startOfDay(for: date)) }
+            let checkInDates = try Date.fetchAll(db, sql: "SELECT date FROM check_ins")
+            for date in checkInDates { result.insert(calendar.startOfDay(for: date)) }
+            return result
+        }) ?? []
+        guard !days.isEmpty else { return 0 }
+        var cursor = calendar.startOfDay(for: Date())
+        if !days.contains(cursor) {
+            guard let yesterday = calendar.date(byAdding: .day, value: -1, to: cursor), days.contains(yesterday) else { return 0 }
+            cursor = yesterday
+        }
+        var streak = 0
+        while days.contains(cursor) {
+            streak += 1
+            guard let previous = calendar.date(byAdding: .day, value: -1, to: cursor) else { break }
+            cursor = previous
+        }
+        return streak
+    }
+
+    /// 最近录入的错题
+    func recentMistakes(limit: Int) -> [Mistake] {
+        guard let dbWriter else { return [] }
+        return (try? dbWriter.read { db in
+            try Mistake.fetchAll(db, sql: "SELECT * FROM mistakes ORDER BY createdAt DESC LIMIT ?", arguments: [max(1, limit)])
+        }) ?? []
     }
 }

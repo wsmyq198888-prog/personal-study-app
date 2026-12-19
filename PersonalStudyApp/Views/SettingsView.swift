@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -9,6 +10,12 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.modelName) private var modelName = "gemini-3.5-flash"
     @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
     @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
+    @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+    @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
+    @AppStorage(ReviewSettingsKeys.reminderHour) private var reminderHour = 20
+    @AppStorage(ReviewSettingsKeys.reminderMinute) private var reminderMinute = 0
+
+    @State private var showingNotificationDenied = false
 
     @State private var counts: (materials: Int, mistakes: Int, pages: Int, cards: Int) = (0, 0, 0, 0)
     @State private var aiUsage: (total: Int, failures: Int, cacheHits: Int, byModel: [(model: String, count: Int)]) = (0, 0, 0, [])
@@ -199,9 +206,35 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("每日复习") {
+                    Stepper(value: $dailyLimit, in: 1...50) {
+                        LabeledContent("每日复习数量") {
+                            Text("\(dailyLimit) 道")
+                                .monospacedDigit()
+                        }
+                    }
+
+                    Toggle("每日复习提醒", isOn: $reminderEnabled)
+                        .onChange(of: reminderEnabled) { _, enabled in
+                            handleReminderToggle(enabled)
+                        }
+
+                    if reminderEnabled {
+                        DatePicker(
+                            "提醒时间",
+                            selection: reminderTimeBinding,
+                            displayedComponents: .hourAndMinute
+                        )
+                    }
+
+                    Text("到点会推送一条本地通知提醒复习，文案带当前到期数量（打开 APP 后刷新）。自签安装下通知是否正常待真机验证。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("关于") {
                     LabeledContent("版本") {
-                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0")
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0")
                             .monospaced()
                             .foregroundStyle(.secondary)
                     }
@@ -270,6 +303,50 @@ struct SettingsView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(resultAlertMessage)
+        }
+        .alert("通知权限未开启", isPresented: $showingNotificationDenied) {
+            Button("去系统设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("复习提醒需要通知权限。请在系统设置里允许「学习」发送通知，再回来打开提醒。")
+        }
+    }
+
+    private var reminderTimeBinding: Binding<Date> {
+        Binding(
+            get: {
+                Calendar.current.date(bySettingHour: reminderHour, minute: reminderMinute, second: 0, of: Date()) ?? Date()
+            },
+            set: { newValue in
+                let components = Calendar.current.dateComponents([.hour, .minute], from: newValue)
+                reminderHour = components.hour ?? 20
+                reminderMinute = components.minute ?? 0
+                if reminderEnabled {
+                    ReminderService.schedule(hour: reminderHour, minute: reminderMinute,
+                                             dueCount: database.todayStats().dueCount)
+                }
+            }
+        )
+    }
+
+    private func handleReminderToggle(_ enabled: Bool) {
+        if enabled {
+            Task { @MainActor in
+                let granted = await ReminderService.requestAuthorization()
+                if granted {
+                    ReminderService.schedule(hour: reminderHour, minute: reminderMinute,
+                                             dueCount: database.todayStats().dueCount)
+                } else {
+                    reminderEnabled = false
+                    showingNotificationDenied = true
+                }
+            }
+        } else {
+            ReminderService.cancel()
         }
     }
 

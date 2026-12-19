@@ -53,9 +53,17 @@ struct TodayView: View {
     @EnvironmentObject private var database: AppDatabase
     @Environment(\.colorScheme) private var colorScheme
 
+    @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+
     @State private var stats = TodayStats()
     @State private var materialCounts: [String: Int] = [:]
     @State private var mistakeCounts: [String: Int] = [:]
+    @State private var dueBySubject: [String: Int] = [:]
+    @State private var streak = 0
+    @State private var nextReviewDate: Date? = nil
+    @State private var recentMistakes: [Mistake] = []
+    @State private var showDailyReview = false
+    @State private var hasSavedSession = false
 
     private var todayString: String {
         let formatter = DateFormatter()
@@ -106,7 +114,7 @@ struct TodayView: View {
                                         .foregroundStyle(.secondary)
                                 }
 
-                                Text("今日已复习 \(stats.reviewedTodayCount) 道")
+                                Text("今日已复习 \(stats.reviewedTodayCount) 道 · 连续复习 \(streak) 天")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
 
@@ -114,12 +122,20 @@ struct TodayView: View {
                                     Text("还没有错题，录入后这里会按间隔排好复习。")
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
+                                } else if stats.dueCount == 0 {
+                                    Text(nextReviewText)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                } else if stats.dueCount > max(1, dailyLimit) {
+                                    Text("今天先复习 \(max(1, dailyLimit)) 道，其余 \(stats.dueCount - max(1, dailyLimit)) 道顺延，可在设置里调整每日数量。")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
                                 }
 
                                 Button {
-                                    onOpenMistakes(.due)
+                                    showDailyReview = true
                                 } label: {
-                                    Text("查看待复习错题")
+                                    Text(hasSavedSession ? "继续今日复习" : "开始今日复习")
                                         .font(.headline)
                                         .foregroundStyle(.white)
                                         .frame(maxWidth: .infinity)
@@ -145,6 +161,66 @@ struct TodayView: View {
                             .buttonStyle(.plain)
 
                             statCard(title: "资料", value: stats.materialTotal)
+                        }
+
+                        if stats.dueCount > 0 {
+                            Text("待复习分布")
+                                .font(.title3.weight(.semibold))
+                                .padding(.top, 2)
+
+                            GlassCard(radius: 20, padding: 16, level: .regular) {
+                                VStack(spacing: 10) {
+                                    ForEach(Subject.allCases, id: \.rawValue) { subject in
+                                        let count = dueBySubject[subject.rawValue] ?? 0
+                                        HStack(spacing: 10) {
+                                            Circle()
+                                                .fill(AppTheme.subjectColor(subject, colorScheme))
+                                                .frame(width: 9, height: 9)
+                                            Text(subject.rawValue)
+                                                .font(.subheadline)
+                                            Spacer()
+                                            Text(count > 0 ? "\(count) 道" : "—")
+                                                .font(.subheadline.monospacedDigit())
+                                                .foregroundStyle(count > 0 ? .primary : .secondary)
+                                        }
+                                        .opacity(count > 0 ? 1 : 0.45)
+                                    }
+                                }
+                            }
+                        }
+
+                        if !recentMistakes.isEmpty {
+                            Text("最近错题")
+                                .font(.title3.weight(.semibold))
+                                .padding(.top, 2)
+
+                            VStack(spacing: 10) {
+                                ForEach(recentMistakes) { mistake in
+                                    NavigationLink {
+                                        MistakeDetailView(mistakeId: mistake.id, initialMistake: mistake)
+                                    } label: {
+                                        GlassCard(radius: 16, padding: 14, level: .thin) {
+                                            HStack(spacing: 10) {
+                                                SubjectIconContainer(subject: mistake.subject, size: 36)
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(recentMistakeTitle(mistake))
+                                                        .font(.subheadline.weight(.medium))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text("\(mistake.subject.rawValue) · \(mistake.masteryRaw) · 下次 \(monthDayText(mistake.nextReviewDate))")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Spacer(minLength: 0)
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
                         }
 
                         Text("六科快捷")
@@ -185,7 +261,36 @@ struct TodayView: View {
             .onChange(of: database.dataVersion) { _, _ in
                 reload()
             }
+            .fullScreenCover(isPresented: $showDailyReview) {
+                DailyReviewView()
+                    .environmentObject(database)
+            }
         }
+    }
+
+    private var nextReviewText: String {
+        if let nextReviewDate {
+            return "今天已完成，下次复习在 \(monthDayText(nextReviewDate))。"
+        }
+        return "今天已完成，暂无排队的复习。"
+    }
+
+    private func monthDayText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+
+    private func recentMistakeTitle(_ mistake: Mistake) -> String {
+        let text = mistake.questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+            return String(text.prefix(40))
+        }
+        if !mistake.chapter.isEmpty {
+            return mistake.chapter
+        }
+        return "\(mistake.subject.rawValue)错题"
     }
 
     private func statCard(title: String, value: Int) -> some View {
@@ -245,6 +350,20 @@ struct TodayView: View {
         stats = database.todayStats()
         materialCounts = database.subjectMaterialCounts()
         mistakeCounts = database.subjectMistakeCounts()
+        dueBySubject = database.dueCountsBySubject()
+        streak = database.streakDays()
+        nextReviewDate = database.nextUpcomingReviewDate()
+        recentMistakes = database.recentMistakes(limit: 3)
+
+        let defaults = UserDefaults.standard
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        let ids = defaults.stringArray(forKey: "review.session.ids") ?? []
+        let savedIndex = defaults.integer(forKey: "review.session.index")
+        hasSavedSession = defaults.string(forKey: "review.session.date") == formatter.string(from: Date())
+            && !ids.isEmpty && savedIndex < ids.count
     }
 }
 

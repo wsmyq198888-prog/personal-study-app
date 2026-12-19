@@ -12,6 +12,10 @@ struct PersonalStudyApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(database)
+                .task {
+                    // 启动时按最新到期数量刷新每日复习提醒文案
+                    ReminderService.refreshIfEnabled(dueCount: database.todayStats().dueCount)
+                }
                 .onOpenURL { url in
                     // 系统分享/「用学习打开」导入：先拷进沙盒，再通知资料页打开导入表单
                     let accessing = url.startAccessingSecurityScopedResource()
