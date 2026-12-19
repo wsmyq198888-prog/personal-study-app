@@ -63,13 +63,15 @@ extension AppDatabase {
             if q.count >= 3 {
                 let escaped = q.replacingOccurrences(of: "\"", with: "\"\"")
                 let pattern = "\"\(escaped)\""
-                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE id IN (SELECT pageId FROM material_pages_fts WHERE material_pages_fts MATCH ?)))"
+                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR tagsJSON LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE id IN (SELECT pageId FROM material_pages_fts WHERE material_pages_fts MATCH ?)))"
+                args.append(like)
                 args.append(like)
                 args.append(like)
                 args.append(like)
                 args.append(pattern)
             } else {
-                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE ocrText LIKE ? OR correctedText LIKE ? OR latexText LIKE ?))"
+                sql += " AND (title LIKE ? OR chapter LIKE ? OR grade LIKE ? OR tagsJSON LIKE ? OR id IN (SELECT materialId FROM material_pages WHERE ocrText LIKE ? OR correctedText LIKE ? OR latexText LIKE ?))"
+                args.append(like)
                 args.append(like)
                 args.append(like)
                 args.append(like)
@@ -149,5 +151,44 @@ extension AppDatabase {
 
             return (total: total, failures: failures, cacheHits: cacheHits, byModel: byModel)
         }) ?? (0, 0, 0, [])
+    }
+
+    // MARK: - 资料库（第2步）
+
+    func saveMaterial(_ material: Material, pages: [MaterialPage]) throws {
+        try write { db in
+            try material.insert(db)
+            for page in pages { try page.insert(db) }
+        }
+    }
+
+    func fetchPages(materialId: String) -> [MaterialPage] {
+        guard let dbWriter else { return [] }
+        return (try? dbWriter.read { db in
+            try MaterialPage.fetchAll(db, sql: "SELECT * FROM material_pages WHERE materialId = ? ORDER BY pageIndex ASC", arguments: [materialId])
+        }) ?? []
+    }
+
+    func updatePageText(pageId: String, corrected: String, latex: String) throws {
+        try write { db in
+            try db.execute(sql: "UPDATE material_pages SET correctedText = ?, latexText = ?, updatedAt = ? WHERE id = ?",
+                           arguments: [corrected, latex, Date(), pageId])
+            if let mid = try String.fetchOne(db, sql: "SELECT materialId FROM material_pages WHERE id = ?", arguments: [pageId]) {
+                try db.execute(sql: "UPDATE materials SET updatedAt = ? WHERE id = ?", arguments: [Date(), mid])
+            }
+        }
+    }
+
+    func updateMaterial(_ material: Material) throws {
+        try write { db in try material.update(db) }
+    }
+
+    /// 删除资料（页面级联删除），返回需删除的图片文件名
+    func deleteMaterial(id: String) throws -> [String] {
+        try write { db in
+            let files = try String.fetchAll(db, sql: "SELECT imagePath FROM material_pages WHERE materialId = ? AND imagePath <> ''", arguments: [id])
+            try db.execute(sql: "DELETE FROM materials WHERE id = ?", arguments: [id])
+            return files
+        }
     }
 }

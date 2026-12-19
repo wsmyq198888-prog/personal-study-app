@@ -53,6 +53,8 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
     var grade: String = ""
     var chapter: String = ""
     var sourceType: String = ""
+    var tagsJSON: String = "[]"
+    var urlString: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
 
@@ -63,6 +65,8 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
         grade: String = "",
         chapter: String = "",
         sourceType: String = "",
+        tagsJSON: String = "[]",
+        urlString: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -72,8 +76,33 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
         self.grade = grade
         self.chapter = chapter
         self.sourceType = sourceType
+        self.tagsJSON = tagsJSON
+        self.urlString = urlString
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    // 兼容旧备份（无 tagsJSON/urlString 字段）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.chinese.rawValue
+        grade = try c.decodeIfPresent(String.self, forKey: .grade) ?? ""
+        chapter = try c.decodeIfPresent(String.self, forKey: .chapter) ?? ""
+        sourceType = try c.decodeIfPresent(String.self, forKey: .sourceType) ?? ""
+        tagsJSON = try c.decodeIfPresent(String.self, forKey: .tagsJSON) ?? "[]"
+        urlString = try c.decodeIfPresent(String.self, forKey: .urlString) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, subjectRaw, grade, chapter, sourceType, tagsJSON, urlString, createdAt, updatedAt
+    }
+
+    var tags: [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
     }
 
     var subject: Subject {

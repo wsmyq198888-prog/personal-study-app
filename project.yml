@@ -25,7 +25,7 @@ targets:
       path: PersonalStudyApp/Info.plist
       properties:
         CFBundleDisplayName: 学习
-        CFBundleShortVersionString: "0.2.0"
+        CFBundleShortVersionString: "0.3.0"
         CFBundleVersion: "1"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
@@ -36,10 +36,20 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: 拍照录入错题和教辅资料
         NSPhotoLibraryUsageDescription: 从相册导入错题和教辅图片
+        LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.adobe.pdf
+          - CFBundleTypeName: Image
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.image
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qixi.personalstudyapp
-        MARKETING_VERSION: "0.2.0"
+        MARKETING_VERSION: "0.3.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"

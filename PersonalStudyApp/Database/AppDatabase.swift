@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     init() {
         do {
@@ -256,6 +256,14 @@ final class AppDatabase: ObservableObject {
                     DELETE FROM mistakes_fts WHERE mistakeId = old.id;
                 END;
                 """)
+        }
+
+        migrator.registerMigration("v2") { db in
+            // 资料标签与网课链接（第2步资料库）
+            try db.alter(table: "materials") { t in
+                t.add(column: "tagsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "urlString", .text).notNull().defaults(to: "")
+            }
         }
 
         try migrator.migrate(pool)

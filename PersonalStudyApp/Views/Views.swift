@@ -391,6 +391,8 @@ struct LibraryView: View {
     @State private var materials: [Material] = []
     @State private var counts: [String: Int] = [:]
     @State private var pageCounts: [String: Int] = [:]
+    @State private var importSource: MaterialImportSource?
+    @State private var pendingFileURL: URL?
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -443,14 +445,19 @@ struct LibraryView: View {
                                 title: isSearching ? "没搜到相关资料" : "还没有资料",
                                 message: isSearching
                                     ? "换个关键词试试"
-                                    : "扫描导入将在第 2 步开放，导入后按学科归档到这里。",
-                                actionTitle: nil,
-                                action: nil
+                                    : "点右上角 + 扫描、从相册或文件导入教辅，识别文字可校对搜索。",
+                                actionTitle: isSearching ? nil : "扫描导入",
+                                action: isSearching ? nil : { importSource = .scan }
                             )
                         } else {
                             ForEach(Array(materials.enumerated()), id: \.element.id) { index, material in
-                                materialRow(material)
-                                    .staggeredEntrance(index: index)
+                                NavigationLink {
+                                    MaterialDetailView(materialId: material.id, initialMaterial: material)
+                                } label: {
+                                    materialRow(material)
+                                }
+                                .buttonStyle(.plain)
+                                .staggeredEntrance(index: index)
                             }
                         }
                     }
@@ -460,6 +467,30 @@ struct LibraryView: View {
             }
             .navigationTitle("资料")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button { importSource = .scan } label: { Label("扫描文档", systemImage: "doc.viewfinder") }
+                        Button { importSource = .photos } label: { Label("从相册导入", systemImage: "photo.on.rectangle") }
+                        Button { importSource = .file } label: { Label("从文件导入 PDF/图片", systemImage: "folder") }
+                        Button { importSource = .link } label: { Label("保存网课链接", systemImage: "link") }
+                    } label: {
+                        Image(systemName: "plus.circle.fill").font(.title3)
+                    }
+                }
+            }
+            .sheet(item: $importSource) { source in
+                MaterialImportView(source: source, defaultSubject: selectedSubject, presetFileURL: pendingFileURL) {
+                    pendingFileURL = nil
+                    reload()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pendingImportFile)) { note in
+                if let url = note.object as? URL {
+                    pendingFileURL = url
+                    importSource = .file
+                }
+            }
             .searchable(text: $searchText, prompt: "搜索标题、章节或页文字")
             .onAppear {
                 reload()
@@ -563,7 +594,7 @@ struct LibraryView: View {
     }
 
     private func materialMeta(_ material: Material) -> String {
-        [material.grade, material.chapter]
+        [material.grade, material.chapter, material.sourceType] + material.tags.map { "#\($0)" }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "·")
