@@ -63,6 +63,7 @@ struct MistakeEditorView: View {
     @State private var cropSourceImage: UIImage?
 
     @State private var isOCRing = false
+    @State private var lastOCRText: String?
     @State private var photoItem: PhotosPickerItem?
     @State private var activeSheet: MistakeEditorSheet?
 
@@ -163,7 +164,7 @@ struct MistakeEditorView: View {
                             cropSourceImage = img
                             activeSheet = .crop
                         }
-                        Button("重新识别") {
+                        Button("本地重新识别") {
                             runOCR(for: img, overwrite: true)
                         }
                         .disabled(isOCRing)
@@ -173,6 +174,18 @@ struct MistakeEditorView: View {
                     }
                     .font(.footnote)
                     .buttonStyle(.bordered)
+                    AITranscribeSection(
+                        image: img,
+                        // 框里还是未改动的本地识别原文时不算用户已改，可直接替换免确认
+                        existingText: questionText == lastOCRText ? "" : questionText,
+                        ocrText: lastOCRText,
+                        onReplace: { questionText = $0 },
+                        onAppend: { text in
+                            questionText = questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? text
+                                : questionText + "\n" + text
+                        }
+                    )
                 }
                 .padding(.vertical, 4)
             } else {
@@ -401,6 +414,7 @@ struct MistakeEditorView: View {
             isOCRing = false
             let text = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
+            lastOCRText = text
             if overwrite {
                 questionText = text
             } else if questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

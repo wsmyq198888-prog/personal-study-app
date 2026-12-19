@@ -424,7 +424,9 @@ enum AIService {
         database: AppDatabase,
         maxTokens: Int = 4000,
         requestTimeout: TimeInterval = 120,
-        forceStrongModel: Bool = false
+        forceStrongModel: Bool = false,
+        temperature: Double = 0.3,
+        allowModelFallback: Bool = true
     ) -> AsyncThrowingStream<AIStreamEvent, Error> {
         let dbBox = AISendableBox(database)
         return AsyncThrowingStream { continuation in
@@ -510,7 +512,9 @@ enum AIService {
                     // ③ 重试退避 + 失败降级换模型（已出字不重试，防重复计费/重复内容）
                     let fallback = routed.model != config.model ? config : lightConfig(from: config)
                     var attempts: [(cfg: AIConfig, delay: Double)] = [(routed, 0), (routed, 0.8)]
-                    if fallback.model != routed.model {
+                    // allowModelFallback=false（如图片转写）：轻量模型未必看得懂图，
+                    // 只重试主模型，失败由调用方降级到本地结果，不换模型瞎试。
+                    if allowModelFallback && fallback.model != routed.model {
                         attempts.append((fallback, 2.0))
                     }
 
@@ -529,7 +533,8 @@ enum AIService {
                                 config: attempt.cfg,
                                 messages: messages,
                                 maxTokens: maxTokens,
-                                requestTimeout: requestTimeout
+                                requestTimeout: requestTimeout,
+                                temperature: temperature
                             ) { delta in
                                 yieldedAny = true
                                 continuation.yield(.delta(delta))
@@ -658,6 +663,7 @@ enum AIService {
         messages: [AIChatMessage],
         maxTokens: Int,
         requestTimeout: TimeInterval,
+        temperature: Double = 0.3,
         onDelta: @escaping (String) -> Void
     ) async throws -> (text: String, usage: AIUsageInfo?) {
         let url = try endpointURL(from: config.baseURL)
@@ -665,7 +671,8 @@ enum AIService {
             model: config.model,
             messages: messages,
             streaming: config.streaming,
-            maxTokens: maxTokens
+            maxTokens: maxTokens,
+            temperature: temperature
         )
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -774,7 +781,8 @@ enum AIService {
         model: String,
         messages: [AIChatMessage],
         streaming: Bool,
-        maxTokens: Int
+        maxTokens: Int,
+        temperature: Double = 0.3
     ) throws -> [String: Any] {
         var messageDicts: [[String: Any]] = []
         for msg in messages {
@@ -792,7 +800,7 @@ enum AIService {
         var body: [String: Any] = [
             "model": model,
             "messages": messageDicts,
-            "temperature": 0.3,
+            "temperature": temperature,
             "max_tokens": maxTokens
         ]
         if streaming {

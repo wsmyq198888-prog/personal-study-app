@@ -774,6 +774,7 @@ struct PageProofreadView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var corrected: String
     @State private var latex: String
+    private let pageImage: UIImage?
     @State private var errorMessage: String?
 
     init(page: MaterialPage, onSaved: @escaping () -> Void) {
@@ -781,6 +782,7 @@ struct PageProofreadView: View {
         self.onSaved = onSaved
         _corrected = State(initialValue: page.correctedText)
         _latex = State(initialValue: page.latexText)
+        pageImage = ImageStore.loadImage(fileName: page.imagePath)
     }
 
     private var alertBinding: Binding<Bool> {
@@ -790,6 +792,28 @@ struct PageProofreadView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("AI 强化识别") {
+                    AITranscribeSection(
+                        image: pageImage,
+                        // 还没改过本地识别原文时可直接替换免确认；改过才弹覆盖确认
+                        existingText: (corrected == page.ocrText && latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            ? ""
+                            : (corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? latex : corrected),
+                        ocrText: page.ocrText,
+                        onReplace: { text in
+                            corrected = text
+                            latex = text
+                        },
+                        onAppend: { text in
+                            corrected = corrected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? text
+                                : corrected + "\n" + text
+                            latex = latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? text
+                                : latex + "\n" + text
+                        }
+                    )
+                }
                 Section("识别文字") {
                     TextEditor(text: $corrected).frame(minHeight: 180)
                 }
