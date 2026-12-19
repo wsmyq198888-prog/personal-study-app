@@ -20,72 +20,188 @@ private extension CGImagePropertyOrientation {
     }
 }
 
-enum OCRService {
-    static func recognize(image: UIImage) async -> String {
-        guard let cgImage = image.cgImage else { return "" }
-        let orientation = CGImagePropertyOrientation(image.imageOrientation)
+struct OCRResult: Sendable {
+    let text: String
+    let averageConfidence: Float
+    let lowConfidenceLineCount: Int
+    let lineCount: Int
+    let isEmpty: Bool
 
-        return await withCheckedContinuation { continuation in
+    static let empty = OCRResult(
+        text: "",
+        averageConfidence: 0,
+        lowConfidenceLineCount: 0,
+        lineCount: 0,
+        isEmpty: true
+    )
+}
+
+enum OCRService {
+    private final class ImageBox: @unchecked Sendable {
+        let image: UIImage
+
+        init(_ image: UIImage) {
+            self.image = image
+        }
+    }
+
+    static func recognize(image: UIImage) async -> String {
+        let result = await recognizeDetailed(image: image)
+        return result.text
+    }
+
+    static func recognizeDetailed(image: UIImage) async -> OCRResult {
+        let imageBox = ImageBox(image)
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<OCRResult, Never>) in
             // 防 perform 抛错与 completion 双回调导致 continuation 重复 resume 崩溃
             let lock = NSLock()
             var resumed = false
-            func resumeOnce(_ value: String) {
+            func resumeOnce(_ value: OCRResult) {
                 lock.lock()
                 let shouldResume = !resumed
                 resumed = true
                 lock.unlock()
                 if shouldResume { continuation.resume(returning: value) }
             }
-            let request = VNRecognizeTextRequest { request, error in
-                if error != nil {
-                    resumeOnce("")
-                    return
-                }
-                guard let observations = request.results as? [VNRecognizedTextObservation], !observations.isEmpty else {
-                    resumeOnce("")
-                    return
-                }
-
-                let sortedObservations = observations.sorted { a, b in
-                    let dy = a.boundingBox.origin.y - b.boundingBox.origin.y
-                    if abs(dy) < 0.01 {
-                        return a.boundingBox.origin.x < b.boundingBox.origin.x
-                    }
-                    return dy > 0
-                }
-
-                var lines: [[VNRecognizedTextObservation]] = []
-                for observation in sortedObservations {
-                    if let lastLine = lines.last,
-                       let last = lastLine.last,
-                       abs(last.boundingBox.origin.y - observation.boundingBox.origin.y) < 0.01 {
-                        lines[lines.count - 1].append(observation)
-                    } else {
-                        lines.append([observation])
-                    }
-                }
-
-                let text = lines.map { line -> String in
-                    line.sorted { $0.boundingBox.origin.x < $1.boundingBox.origin.x }
-                        .compactMap { $0.topCandidates(1).first?.string }
-                        .joined(separator: " ")
-                }.joined(separator: "\n")
-
-                resumeOnce(text)
-            }
-
-            request.recognitionLevel = .accurate
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.usesLanguageCorrection = true
 
             DispatchQueue.global(qos: .userInitiated).async {
+                guard let prepared = prepareImageForRecognition(imageBox.image) else {
+                    resumeOnce(.empty)
+                    return
+                }
+
+                let request = VNRecognizeTextRequest { request, error in
+                    if error != nil {
+                        resumeOnce(.empty)
+                        return
+                    }
+                    guard let observations = request.results as? [VNRecognizedTextObservation], !observations.isEmpty else {
+                        resumeOnce(.empty)
+                        return
+                    }
+
+                    let sortedObservations = observations.sorted { a, b in
+                        let dy = a.boundingBox.origin.y - b.boundingBox.origin.y
+                        if abs(dy) < 0.01 {
+                            return a.boundingBox.origin.x < b.boundingBox.origin.x
+                        }
+                        return dy > 0
+                    }
+
+                    var lines: [[VNRecognizedTextObservation]] = []
+                    for observation in sortedObservations {
+                        if let lastLine = lines.last,
+                           let last = lastLine.last,
+                           abs(last.boundingBox.origin.y - observation.boundingBox.origin.y) < 0.01 {
+                            lines[lines.count - 1].append(observation)
+                        } else {
+                            lines.append([observation])
+                        }
+                    }
+
+                    var lineTexts: [String] = []
+                    lineTexts.reserveCapacity(lines.count)
+
+                    var confidenceSum: Float = 0
+                    var confidenceCount = 0
+                    var lowConfidenceLineCount = 0
+
+                    for line in lines {
+                        let sortedLine = line.sorted { $0.boundingBox.origin.x < $1.boundingBox.origin.x }
+                        var lineStrings: [String] = []
+                        lineStrings.reserveCapacity(sortedLine.count)
+
+                        var lineConfidenceSum: Float = 0
+                        var lineConfidenceCount = 0
+
+                        for observation in sortedLine {
+                            // topCandidates 可能为空：跳过该 observation，不计入文本与置信度统计
+                            guard let candidate = observation.topCandidates(1).first else { continue }
+
+                            lineStrings.append(candidate.string)
+
+                            let confidence = candidate.confidence
+                            lineConfidenceSum += confidence
+                            lineConfidenceCount += 1
+                            confidenceSum += confidence
+                            confidenceCount += 1
+                        }
+
+                        // 低置信度行口径：一行内仅统计有 topCandidate 的 observation 的 confidence 平均值；
+                        // 若该行没有可用候选，则不参与 lowConfidenceLineCount 判断。
+                        if lineConfidenceCount > 0 {
+                            let lineAverageConfidence = lineConfidenceSum / Float(lineConfidenceCount)
+                            if lineAverageConfidence < 0.5 {
+                                lowConfidenceLineCount += 1
+                            }
+                        }
+
+                        lineTexts.append(lineStrings.joined(separator: " "))
+                    }
+
+                    let text = lineTexts.joined(separator: "\n")
+                    let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedText.isEmpty else {
+                        resumeOnce(.empty)
+                        return
+                    }
+
+                    let averageConfidence = confidenceCount > 0 ? confidenceSum / Float(confidenceCount) : 0
+                    let lineCount = text.components(separatedBy: "\n").count
+
+                    let result = OCRResult(
+                        text: text,
+                        averageConfidence: averageConfidence,
+                        lowConfidenceLineCount: lowConfidenceLineCount,
+                        lineCount: lineCount,
+                        isEmpty: false
+                    )
+                    resumeOnce(result)
+                }
+
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                request.usesLanguageCorrection = true
+
                 do {
-                    let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+                    let handler = VNImageRequestHandler(cgImage: prepared.cgImage, orientation: prepared.orientation, options: [:])
                     try handler.perform([request])
                 } catch {
-                    resumeOnce("")
+                    resumeOnce(.empty)
                 }
             }
+        }
+    }
+
+    private static func prepareImageForRecognition(_ image: UIImage) -> (cgImage: CGImage, orientation: CGImagePropertyOrientation)? {
+        guard image.cgImage != nil else { return nil }
+
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let maxPixel = max(pixelWidth, pixelHeight)
+        guard maxPixel > 0 else { return nil }
+
+        if maxPixel < 1600 {
+            let scaleFactor = 1600.0 / maxPixel
+            let targetSize = CGSize(
+                width: image.size.width * image.scale * scaleFactor,
+                height: image.size.height * image.scale * scaleFactor
+            )
+            guard targetSize.width > 0, targetSize.height > 0 else { return nil }
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+            let resizedImage = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+
+            guard let cgImage = resizedImage.cgImage else { return nil }
+            return (cgImage, .up)
+        } else {
+            guard let cgImage = image.cgImage else { return nil }
+            return (cgImage, CGImagePropertyOrientation(image.imageOrientation))
         }
     }
 }

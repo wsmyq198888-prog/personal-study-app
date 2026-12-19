@@ -73,6 +73,8 @@ struct MistakeEditorView: View {
 
     @State private var isOCRing = false
     @State private var lastOCRText: String?
+    @State private var lastOCRResult: OCRResult?
+    @State private var ocrEmptyHint = false
     @State private var photoItem: PhotosPickerItem?
     @State private var activeSheet: MistakeEditorSheet?
 
@@ -203,6 +205,16 @@ struct MistakeEditorView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if ocrEmptyHint {
+                        Text("没有识别出文字，原图已保留。可以手动输入题目，或用下方 AI 强化识别；公式和图表请以原图为准。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    } else if let r = lastOCRResult {
+                        Text(r.lowConfidenceLineCount > 0
+                             ? "识别置信度约 \(Int(r.averageConfidence * 100))%，有 \(r.lowConfidenceLineCount) 行把握不大，请对照原图检查修正。"
+                             : "识别置信度约 \(Int(r.averageConfidence * 100))%，可直接修改文字。")
+                            .font(.footnote)
+                            .foregroundStyle(r.lowConfidenceLineCount > 0 ? .orange : .secondary)
                     }
                     HStack(spacing: 10) {
                         Button("裁剪") {
@@ -473,6 +485,8 @@ struct MistakeEditorView: View {
         currentImage = nil
         imageChanged = true
         imageRemoved = true
+        lastOCRResult = nil
+        ocrEmptyHint = false
     }
 
     private func handlePhotoItem(_ item: PhotosPickerItem?) {
@@ -524,13 +538,16 @@ struct MistakeEditorView: View {
         isOCRing = true
         let ocrStartedAt = Date()
         Task { @MainActor in
-            let recognized = await OCRService.recognize(image: image)
+            let result = await OCRService.recognizeDetailed(image: image)
             isOCRing = false
+            lastOCRResult = result.isEmpty ? nil : result
+            ocrEmptyHint = result.isEmpty
             DiagnosticLog.record(database: database, stage: "错题OCR",
                                  startedAt: ocrStartedAt,
-                                 message: recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? "未识别出文字" : "识别出 \(recognized.count) 字")
-            let text = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+                                 message: result.isEmpty
+                                    ? "未识别出文字（原图保留）"
+                                    : "识别出 \(result.text.count) 字，置信度 \(Int(result.averageConfidence * 100))%，低置信 \(result.lowConfidenceLineCount)/\(result.lineCount) 行")
+            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             lastOCRText = text
             if overwrite {
