@@ -51,15 +51,15 @@ final class AgentBankCenter: ObservableObject {
 
     func bankStats(database: AppDatabase) -> (questions: Int, knowledge: Int, due: Int) {
         let questions = (try? database.agentRead { db in
-            Int.fetchOne(db, sql: "SELECT COUNT(*) FROM question_bank") ?? 0
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM question_bank") ?? 0
         }) ?? 0
 
         let knowledge = (try? database.agentRead { db in
-            Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_base") ?? 0
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM knowledge_base") ?? 0
         }) ?? 0
 
         let due = (try? database.agentRead { db in
-            Int.fetchOne(
+            try Int.fetchOne(
                 db,
                 sql: "SELECT COUNT(*) FROM question_bank WHERE nextReviewDate IS NULL OR nextReviewDate <= ?",
                 arguments: [Date()]
@@ -93,7 +93,7 @@ final class AgentBankCenter: ObservableObject {
                 !$0.questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             let emptyExplainCount = try database.agentRead { db in
-                Int.fetchOne(
+                try Int.fetchOne(
                     db,
                     sql: "SELECT COUNT(*) FROM question_bank WHERE explanationText IS NULL OR explanationText = ''"
                 ) ?? 0
@@ -189,7 +189,7 @@ final class AgentBankCenter: ObservableObject {
 
             let hash = questionHash(text)
             let exists = try database.agentRead { db in
-                (Int.fetchOne(
+                (try Int.fetchOne(
                     db,
                     sql: "SELECT COUNT(*) FROM question_bank WHERE contentHash = ?",
                     arguments: [hash]
@@ -211,9 +211,9 @@ final class AgentBankCenter: ObservableObject {
                 methodsText: mistake.solutionMethodsText,
                 errorReasonRaw: mistake.errorReasonRaw,
                 sourceKind: "mistake",
-                sourceMaterialId: mistake.sourceMaterialId,
+                sourceMaterialId: mistake.sourceMaterialId ?? "",
                 sourceMaterialTitle: "",
-                sourcePageId: mistake.sourcePageId,
+                sourcePageId: mistake.sourcePageId ?? "",
                 sourcePageIndex: 0,
                 sourceMistakeId: mistake.id,
                 contentHash: hash,
@@ -309,7 +309,7 @@ final class AgentBankCenter: ObservableObject {
 
             let hash = questionHash(text)
             let exists = try database.agentRead { db in
-                (Int.fetchOne(
+                (try Int.fetchOne(
                     db,
                     sql: "SELECT COUNT(*) FROM question_bank WHERE contentHash = ?",
                     arguments: [hash]
@@ -333,9 +333,9 @@ final class AgentBankCenter: ObservableObject {
                 sourceKind: "material",
                 sourceMaterialId: material.id,
                 sourceMaterialTitle: material.title,
-                sourcePageId: page?.id,
+                sourcePageId: page?.id ?? "",
                 sourcePageIndex: pageIndex,
-                sourceMistakeId: nil,
+                sourceMistakeId: "",
                 contentHash: hash,
                 masteryRaw: "new",
                 intervalDays: 0,
@@ -363,7 +363,7 @@ final class AgentBankCenter: ObservableObject {
             guard !title.isEmpty else { continue }
 
             let exists = try database.agentRead { db in
-                (Int.fetchOne(
+                (try Int.fetchOne(
                     db,
                     sql: "SELECT COUNT(*) FROM knowledge_base WHERE sourceMaterialId = ? AND title = ? AND sourcePageIndex = ?",
                     arguments: [material.id, title, pageIndex]
@@ -382,7 +382,7 @@ final class AgentBankCenter: ObservableObject {
                 knowledgePointsJSON: encodeStringArray(item.knowledgePoints ?? []),
                 sourceMaterialId: material.id,
                 sourceMaterialTitle: material.title,
-                sourcePageId: page?.id,
+                sourcePageId: page?.id ?? "",
                 sourcePageIndex: pageIndex,
                 createdAt: Date(),
                 updatedAt: Date()
@@ -695,7 +695,7 @@ extension AppDatabase {
 
             question.intervalDays = interval
             question.reviewCount += 1
-            question.nextReviewDate = Calendar.current.date(byAdding: .day, value: interval, to: Date())
+            question.nextReviewDate = Calendar.current.date(byAdding: .day, value: interval, to: Date()) ?? Date()
             question.updatedAt = Date()
 
             try question.update(db)

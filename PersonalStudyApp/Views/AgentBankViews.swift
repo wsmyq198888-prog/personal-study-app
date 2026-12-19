@@ -655,11 +655,11 @@ struct BankQuestionDetailView: View {
             VStack(alignment: .leading, spacing: 10) {
                 sectionTitle("来源")
 
-                if let materialId = question.sourceMaterialId, !materialId.isEmpty {
+                if !question.sourceMaterialId.isEmpty {
                     NavigationLink {
                         MaterialDetailView(
-                            materialId: materialId,
-                            initialMaterial: nil,
+                            materialId: question.sourceMaterialId,
+                            initialMaterial: Material(id: question.sourceMaterialId, title: question.sourceMaterialTitle, subjectRaw: question.subjectRaw),
                             initialPageIndex: question.sourcePageIndex
                         )
                     } label: {
@@ -798,11 +798,11 @@ struct KnowledgeBaseDetailView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                if let materialId = entry.sourceMaterialId, !materialId.isEmpty {
+                if !entry.sourceMaterialId.isEmpty {
                     NavigationLink {
                         MaterialDetailView(
-                            materialId: materialId,
-                            initialMaterial: nil,
+                            materialId: entry.sourceMaterialId,
+                            initialMaterial: Material(id: entry.sourceMaterialId, title: entry.sourceMaterialTitle, subjectRaw: entry.subjectRaw),
                             initialPageIndex: entry.sourcePageIndex
                         )
                     } label: {
