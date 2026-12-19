@@ -501,7 +501,6 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         case intervalDays, nextReviewDate, lastReviewDate, consecutiveCorrect, createdAt, updatedAt
         case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
         case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
-        case myProcessText, solutionMethodsText, agentSourceRefsJSON, agentAnalyzedAt
     }
 
     var subject: Subject {

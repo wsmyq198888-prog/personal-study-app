@@ -879,9 +879,9 @@ final class AgentCenter: ObservableObject {
 
     func profileContext(database: AppDatabase) -> String {
         var summary = ""
-        if let fetched = try? database.agentRead({ db in
+        if let row = try? database.agentRead({ db in
             try Row.fetchOne(db, sql: "SELECT summaryText FROM agent_profile WHERE id = 'main'")
-        }), let row = fetched {
+        }) {
             summary = (row["summaryText"] as? String) ?? ""
         }
         if summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
