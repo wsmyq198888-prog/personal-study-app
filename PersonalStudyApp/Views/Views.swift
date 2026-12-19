@@ -99,6 +99,25 @@ struct TodayView: View {
 
                         AgentBriefingCard()
                         AgentStatusCard()
+                        NavigationLink {
+                            AgentBankView()
+                        } label: {
+                            GlassCard(radius: 18, padding: 14, level: .regular) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "tray.full.fill")
+                                        .foregroundStyle(AppTheme.accent(colorScheme))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Agent 题库 + 知识库").font(.headline).foregroundStyle(.primary)
+                                        Text("错题、教辅例题、卷子题全汇总，知识按单元小结整理")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
 
                         GlassCard(
                             radius: 28,
