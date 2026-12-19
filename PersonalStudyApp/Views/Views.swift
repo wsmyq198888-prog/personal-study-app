@@ -433,7 +433,7 @@ struct LibraryView: View {
                                     }
                                 }
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(AppTheme.accent)
+                                .foregroundStyle(AppTheme.accent(colorScheme))
                             }
                         }
 
@@ -488,12 +488,12 @@ struct LibraryView: View {
                 radius: 20,
                 padding: 16,
                 level: .regular,
-                glow: AppTheme.subjectColor(subject)
+                glow: AppTheme.subjectColor(subject, colorScheme)
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Capsule()
-                            .fill(AppTheme.subjectColor(subject))
+                            .fill(AppTheme.subjectColor(subject, colorScheme))
                             .frame(width: 28, height: 3)
                         Spacer()
                     }
@@ -504,7 +504,7 @@ struct LibraryView: View {
                         if isSelected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title3)
-                                .foregroundStyle(AppTheme.subjectColor(subject))
+                                .foregroundStyle(AppTheme.subjectColor(subject, colorScheme))
                         }
                     }
 
@@ -520,7 +520,7 @@ struct LibraryView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .stroke(
-                        isSelected ? AppTheme.subjectColor(subject) : Color.clear,
+                        isSelected ? AppTheme.subjectColor(subject, colorScheme) : Color.clear,
                         lineWidth: 2
                     )
             }
@@ -533,7 +533,7 @@ struct LibraryView: View {
             radius: 16,
             padding: 14,
             level: .thin,
-            glow: AppTheme.subjectColor(material.subject)
+            glow: AppTheme.subjectColor(material.subject, colorScheme)
         ) {
             HStack(spacing: 12) {
                 SubjectIconContainer(subject: material.subject, size: 40)
@@ -648,7 +648,7 @@ struct MistakesView: View {
                 FilterChip(
                     title: "全部",
                     icon: "square.grid.2x2",
-                    color: AppTheme.accent,
+                    color: AppTheme.accent(colorScheme),
                     isSelected: filter == .all,
                     action: { setFilter(.all) }
                 )
@@ -657,7 +657,7 @@ struct MistakesView: View {
                     FilterChip(
                         title: subject.rawValue,
                         icon: AppTheme.subjectIcon(subject),
-                        color: AppTheme.subjectColor(subject),
+                        color: AppTheme.subjectColor(subject, colorScheme),
                         isSelected: filter == .subject(subject),
                         action: { setFilter(.subject(subject)) }
                     )
@@ -674,7 +674,7 @@ struct MistakesView: View {
                 FilterChip(
                     title: "待复习",
                     icon: "clock.arrow.circlepath",
-                    color: AppTheme.accent,
+                    color: AppTheme.accent(colorScheme),
                     isSelected: filter == .due,
                     action: { setFilter(.due) }
                 )
@@ -687,18 +687,18 @@ struct MistakesView: View {
             radius: 24,
             padding: 20,
             level: .hero,
-            glow: AppTheme.subjectColor(mistake.subject)
+            glow: AppTheme.subjectColor(mistake.subject, colorScheme)
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("最新错题")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(AppTheme.subjectColor(mistake.subject))
+                        .foregroundStyle(AppTheme.subjectColor(mistake.subject, colorScheme))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(
                             Capsule()
-                                .fill(AppTheme.subjectColor(mistake.subject).opacity(0.14))
+                                .fill(AppTheme.subjectColor(mistake.subject, colorScheme).opacity(0.14))
                         )
 
                     Spacer(minLength: 8)
@@ -740,7 +740,7 @@ struct MistakesView: View {
             radius: 16,
             padding: 14,
             level: .thin,
-            glow: AppTheme.subjectColor(mistake.subject)
+            glow: AppTheme.subjectColor(mistake.subject, colorScheme)
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
