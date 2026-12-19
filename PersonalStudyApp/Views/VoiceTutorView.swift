@@ -1,6 +1,7 @@
 import SwiftUI
 import Speech
 import AVFoundation
+import UIKit
 
 // MARK: - 语音讲题通话模式
 // 像和真人语音通话一样讲题：中文识别 + 流式生成按句朗读 + 随时打断。
@@ -45,6 +46,18 @@ final class VoiceTutorController: NSObject, ObservableObject {
 
     private var streamTask: Task<Void, Never>?
     private var silenceTask: Task<Void, Never>?
+    private var firstTokenWatchdog: Task<Void, Never>?
+    // 反应时长：停顿判定（说完到发请求）压到 0.7 秒；短答/句号结尾再快一点
+    private let silenceFinalizeDelay: TimeInterval = 0.7
+    private let shortAnswerFinalizeDelay: TimeInterval = 0.45
+    // 首段攒够约 12 字就开口，后续整段 36 字衔接保流畅
+    private let firstChunkMinLength = 12
+    private let laterChunkMinLength = 36
+    private var lastFinalizedNormalized: String = ""
+    private var lastFinalizedAt: Date = .distantPast
+    private var prewarmedThisUtterance = false
+    private var preparedImageData: Data?
+    private let requestBox = RecognitionRequestBox()
     private var sentenceBuffer: String = ""
     // 流畅度优先：整段攒够再朗读，片段直接排进合成器内部队列无缝衔接，
     // 不再一句一停等 didFinish 才发下一句（那是卡顿主因）。
@@ -78,6 +91,15 @@ final class VoiceTutorController: NSObject, ObservableObject {
             errorText = "还没配置 AI 接口，请先去设置里填 B.AI 密钥。"
             return
         }
+        // 进通话界面立刻预热连接（与权限弹窗并行），首轮请求免握手等待
+        AIService.prewarm(config: voiceConfig(hasImage: imageData != nil))
+        // 题目图片提前在后台压缩，开场请求不卡在图片处理上
+        if let imageData {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let compressed = Self.compressForVoice(imageData)
+                await MainActor.run { self?.preparedImageData = compressed }
+            }
+        }
         requestPermissions { [weak self] granted, message in
             guard let self else { return }
             if granted {
@@ -93,6 +115,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
     func endCall() {
         streamTask?.cancel()
         silenceTask?.cancel()
+        firstTokenWatchdog?.cancel()
         synthesizer.stopSpeaking(at: .immediate)
         stopRecognition()
         if audioEngine.isRunning { audioEngine.stop() }
@@ -125,6 +148,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         synthesizer.stopSpeaking(at: .immediate)
         streamTask?.cancel()
         silenceTask?.cancel()
+        firstTokenWatchdog?.cancel()
         pendingOriginalTexts.removeAll()
         activeUtterances.removeAll()
         currentOriginalText = ""
@@ -138,8 +162,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         } else {
             state = .listening
             if manual {
-                // 手动按下：重启识别会话，保证立刻是干净的聆听状态
-                stopRecognition()
+                // 手动按下：重启识别会话（引擎不停），立刻是干净的聆听状态
+                stopRecognition(keepEngine: true)
                 startRecognition()
             } else if recognitionTask == nil {
                 // 语音打断：识别会话继续跑，不丢用户正在说的话
@@ -260,14 +284,15 @@ final class VoiceTutorController: NSObject, ObservableObject {
         var messages: [AIChatMessage] = [
             AIChatMessage(role: .system, text: AIService.voiceSystemPrompt(subject: subject))
         ]
-        // 历史轮次（不含图片，控制上下文长度）
-        for turn in turns.suffix(12) {
-            messages.append(AIChatMessage(role: turn.role, text: turn.text))
+        // 历史轮次裁剪：只带最近 8 轮且单轮截断，上下文越短模型首字越快
+        for turn in turns.suffix(8) {
+            let limit = turn.role == .assistant ? 300 : 200
+            messages.append(AIChatMessage(role: turn.role, text: String(turn.text.prefix(limit))))
         }
-        let attachImage = isOpening ? imageData : nil
+        let attachImage = isOpening ? (preparedImageData ?? imageData) : nil
         var userText = trimmed
         if isOpening, !questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            userText += "\n题目文字：\(questionText)"
+            userText += "\n题目文字：\(String(questionText.prefix(1000)))"
         }
         messages.append(AIChatMessage(role: .user, text: userText, imageData: attachImage))
 
@@ -277,6 +302,17 @@ final class VoiceTutorController: NSObject, ObservableObject {
         streamTask = Task { [weak self] in
             guard let self else { return }
             var fullText = ""
+            // 首字看门狗：15 秒没等到第一个字就停下立刻提示，不让用户干等
+            self.firstTokenWatchdog?.cancel()
+            self.firstTokenWatchdog = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard let self, !Task.isCancelled, self.state == .thinking else { return }
+                self.streamTask?.cancel()
+                self.generationFinished = true
+                self.errorText = "AI 这次反应太慢，已停下。检查网络后点打断再说一次。"
+                self.state = self.isMuted ? .paused : .listening
+                if !self.isMuted { self.startRecognition() }
+            }
             do {
                 let stream = AIService.streamChat(
                     config: config,
@@ -284,12 +320,15 @@ final class VoiceTutorController: NSObject, ObservableObject {
                     purpose: "voice_tutor",
                     contextId: "voice-\(self.sourceMistakeId ?? "free")",
                     useCache: false,
-                    database: database
+                    database: database,
+                    maxTokens: 600,
+                    requestTimeout: 30
                 )
                 for try await event in stream {
                     if Task.isCancelled { return }
                     switch event {
                     case .delta(let delta):
+                        if fullText.isEmpty { self.firstTokenWatchdog?.cancel() }
                         fullText += delta
                         self.enqueueSentences(from: delta, flush: false)
                     case .finished:
@@ -308,6 +347,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 return
             } catch {
                 if Task.isCancelled { return }
+                self.firstTokenWatchdog?.cancel()
                 self.generationFinished = true
                 self.errorText = "AI 回复失败：\(error.localizedDescription)。检查网络后点麦克风再说一次。"
                 self.state = .listening
@@ -332,7 +372,14 @@ final class VoiceTutorController: NSObject, ObservableObject {
             request.requiresOnDeviceRecognition = true
         }
         recognitionRequest = request
+        requestBox.request = request
 
+        // 引擎已在跑（上一句刚收尾/打断重启）：只换识别请求，
+        // 不停引擎、不重装 tap，省掉每轮停启麦克风的几百毫秒
+        if audioEngine.isRunning {
+            beginRecognitionTask(recognizer: recognizer, request: request)
+            return
+        }
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
@@ -343,8 +390,9 @@ final class VoiceTutorController: NSObject, ObservableObject {
         // 大缓冲减少回调次数；电平计算抽样 + 节流到约 8fps，
         // 不让识别回调挤占主线程导致朗读/界面卡顿
         var lastLevelUpdate = Date.distantPast
+        let box = requestBox
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            request.append(buffer)
+            box.request?.append(buffer)
             let now = Date()
             guard now.timeIntervalSince(lastLevelUpdate) > 0.12 else { return }
             lastLevelUpdate = now
@@ -369,19 +417,25 @@ final class VoiceTutorController: NSObject, ObservableObject {
             errorText = "麦克风启动失败：\(error.localizedDescription)"
             return
         }
+        beginRecognitionTask(recognizer: recognizer, request: request)
+    }
 
+    private func beginRecognitionTask(recognizer: SFSpeechRecognizer, request: SFSpeechAudioBufferRecognitionRequest) {
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
+                // 已被新一轮识别替换的旧会话回调直接忽略，
+                // 防止旧会话的取消回调误杀新会话/停引擎
+                guard self.recognitionRequest === request else { return }
                 if let result {
                     let text = result.bestTranscription.formattedString
                     self.handlePartial(text, isFinal: result.isFinal)
                 }
                 if error != nil || (result?.isFinal ?? false) {
-                    self.stopRecognition()
+                    self.stopRecognition(keepEngine: true)
                     // 聆听状态下识别会话结束（静音超时等）自动重启，保持常听
                     if self.state == .listening, !self.isMuted {
-                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        try? await Task.sleep(nanoseconds: 80_000_000)
                         if self.state == .listening, !self.isMuted { self.startRecognition() }
                     }
                 }
@@ -389,14 +443,34 @@ final class VoiceTutorController: NSObject, ObservableObject {
         }
     }
 
-    private func stopRecognition() {
+    /// keepEngine=true 时只结束识别会话、引擎与 tap 继续跑，
+    /// 下一轮识别立刻接上（收尾发请求/打断重启都走这条快路）。
+    private func stopRecognition(keepEngine: Bool = false) {
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest?.endAudio()
         recognitionRequest = nil
-        if audioEngine.isRunning { audioEngine.stop() }
-        audioEngine.inputNode.removeTap(onBus: 0)
-        audioLevel = 0
+        requestBox.request = nil
+        if !keepEngine {
+            if audioEngine.isRunning { audioEngine.stop() }
+            audioEngine.inputNode.removeTap(onBus: 0)
+            audioLevel = 0
+        }
+    }
+
+    /// 题目图片压缩：长边 1280、JPEG 0.75，后台线程执行，减小上传与模型看图耗时。
+    nonisolated static func compressForVoice(_ data: Data) -> Data {
+        guard let image = UIImage(data: data) else { return data }
+        let maxSide: CGFloat = 1280
+        let size = image.size
+        guard max(size.width, size.height) > maxSide else {
+            return image.jpegData(compressionQuality: 0.75) ?? data
+        }
+        let scale = maxSide / max(size.width, size.height)
+        let target = CGSize(width: size.width * scale, height: size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in image.draw(in: CGRect(origin: .zero, size: target)) }
+        return resized.jpegData(compressionQuality: 0.75) ?? data
     }
 
     private func normalized(_ text: String) -> String {
@@ -410,6 +484,13 @@ final class VoiceTutorController: NSObject, ObservableObject {
         let isStop = stopWords.contains { trimmed.contains($0) }
 
         if state == .speaking || state == .thinking {
+            // 刚收尾那句的识别残留（同一句被重复上报）不算打断
+            let heardNow = normalized(trimmed)
+            if Date().timeIntervalSince(lastFinalizedAt) < 3,
+               !lastFinalizedNormalized.isEmpty,
+               lastFinalizedNormalized.contains(heardNow) || heardNow == lastFinalizedNormalized {
+                return
+            }
             // 回声过滤：识别到的若是 AI 正在念的内容，忽略
             let heard = normalized(trimmed)
             if !isStop, heard.count >= 2, spokenNormalizedAll.contains(heard) {
@@ -426,6 +507,11 @@ final class VoiceTutorController: NSObject, ObservableObject {
 
         guard state == .listening else { return }
         partialText = trimmed
+        // 用户一开口就预热连接（不提前发请求），说完发请求时连接已就绪
+        if !prewarmedThisUtterance {
+            prewarmedThisUtterance = true
+            AIService.prewarm(config: voiceConfig(hasImage: false))
+        }
         if isFinal {
             finalizeUserUtterance()
         } else {
@@ -435,8 +521,13 @@ final class VoiceTutorController: NSObject, ObservableObject {
 
     private func scheduleSilenceFinalize() {
         silenceTask?.cancel()
+        // 停顿判定 0.7 秒（原 1.2 秒）；短答（懂了/继续/没懂）或句号结尾 0.45 秒立刻发
+        let text = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortAnswers = ["懂了", "理解了", "继续", "没懂", "听不懂", "不理解", "好", "嗯", "对", "会了", "明白了"]
+        let isShort = text.count <= 6 && shortAnswers.contains { text.contains($0) }
+        let delay = (isShort || text.hasSuffix("。") || text.hasSuffix("？")) ? shortAnswerFinalizeDelay : silenceFinalizeDelay
         silenceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled else { return }
             if self.state == .listening { self.finalizeUserUtterance() }
         }
@@ -446,7 +537,13 @@ final class VoiceTutorController: NSObject, ObservableObject {
         let text = partialText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, state == .listening else { return }
         partialText = ""
-        stopRecognition()
+        prewarmedThisUtterance = false
+        lastFinalizedNormalized = normalized(text)
+        lastFinalizedAt = Date()
+        // 轻震动确认「听到了」，界面立刻切思考中，等待可感知
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        // 只结束识别会话、引擎不停，sendUserTurn 里立刻接上新识别听打断
+        stopRecognition(keepEngine: true)
         sendUserTurn(text)
     }
 
@@ -459,11 +556,21 @@ final class VoiceTutorController: NSObject, ObservableObject {
         sentenceBuffer += delta
         let terminators: Set<Character> = ["。", "！", "？", "；", "\n"]
         while true {
-            let minLength = chunksEnqueuedThisTurn == 0 ? 14 : 36
+            let minLength = chunksEnqueuedThisTurn == 0 ? firstChunkMinLength : laterChunkMinLength
             if let lastTerm = sentenceBuffer.lastIndex(where: { terminators.contains($0) }) {
                 let head = String(sentenceBuffer[...lastTerm])
                 if head.count >= minLength || flush {
                     sentenceBuffer = String(sentenceBuffer[sentenceBuffer.index(after: lastTerm)...])
+                    enqueueChunk(head)
+                    continue
+                }
+            }
+            if chunksEnqueuedThisTurn == 0, sentenceBuffer.count >= 24 {
+                // 首句太长还没句号：在逗号处先开口，不等整句生成完
+                if let cut = sentenceBuffer.lastIndex(where: { "，、：".contains($0) }),
+                   sentenceBuffer.distance(from: sentenceBuffer.startIndex, to: cut) >= 10 {
+                    let head = String(sentenceBuffer[...cut])
+                    sentenceBuffer = String(sentenceBuffer[sentenceBuffer.index(after: cut)...])
                     enqueueChunk(head)
                     continue
                 }
@@ -598,6 +705,17 @@ final class VoiceTutorController: NSObject, ObservableObject {
     }
 }
 
+/// 识别请求盒：tap 回调在音频线程读、主线程换请求，锁保护。
+/// 引擎与 tap 常驻、只换请求，省掉每轮停启麦克风的延迟。
+final class RecognitionRequestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: SFSpeechAudioBufferRecognitionRequest?
+    var request: SFSpeechAudioBufferRecognitionRequest? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
 extension VoiceTutorController: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         Task { @MainActor in
@@ -682,6 +800,10 @@ struct VoiceTutorView: View {
                     .lineLimit(4)
                     .padding(.horizontal, 28)
                     .animation(.easeInOut(duration: 0.25), value: stateLabel)
+                if controller.state == .thinking {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 if let error = controller.errorText {
                     Text(error)
                         .font(.footnote)

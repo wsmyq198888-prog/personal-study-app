@@ -122,6 +122,44 @@ enum AIService {
     static let promptVersion = "v1"
     static let defaultBaseURL = "https://api.b.ai/v1"
 
+    /// 全局复用同一 URLSession：连接池保活，语音通话预热后首轮免握手延迟。
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 300
+        return URLSession(configuration: config)
+    }()
+
+    private static var lastPrewarmAt: [String: Date] = [:]
+    private static let prewarmLock = NSLock()
+
+    /// 连接预热：进通话界面即对接口发一个轻量 GET（模型列表，不耗 token），
+    /// 把 DNS/TLS/HTTP 连接提前建好并留在连接池里，用户说完发请求时直接复用。
+    /// 同一地址 60 秒内只预热一次，失败静默（真请求时再报错）。
+    static func prewarm(config: AIConfig) {
+        guard config.isConfigured else { return }
+        var base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard let url = URL(string: base + "/models") else { return }
+        prewarmLock.lock()
+        let now = Date()
+        if let last = lastPrewarmAt[base], now.timeIntervalSince(last) < 60 {
+            prewarmLock.unlock()
+            return
+        }
+        lastPrewarmAt[base] = now
+        prewarmLock.unlock()
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 10
+        Task.detached(priority: .utility) {
+            _ = try? await session.data(for: request)
+        }
+    }
+
     static let mainModelPresets: [AIModelPreset] = [
         AIModelPreset(name: "gemini-3.5-flash", inputPrice: 1.50, outputPrice: 9.00),
         AIModelPreset(name: "claude-sonnet-4.6", inputPrice: 3.00, outputPrice: 15.00),
@@ -179,9 +217,10 @@ enum AIService {
     static func voiceSystemPrompt(subject: Subject?) -> String {
         var lines: [String] = []
         lines.append("你是 Sage，正在和高中生语音通话讲题，像真人老师一样说话：口语化、亲切、简短，一次只讲一小段。")
+        lines.append("开口要快：第一句不超过 15 个字，先一句结论或招呼（如「好，我们看这道题。」「懂了，这一步是关键。」），立刻说出口，再展开讲，不要铺垫、不要复述题目。")
         lines.append("核心是高中六科（语文、数学、英语、物理、化学、生物）讲题与学习辅导，不用大学方法替代。")
         lines.append("教学节奏（必须遵守）：每讲 2-3 步或一个关键点就停下来，问一句「懂了没有？哪里不理解？」，等学生回答。学生说理解了或继续，就往下讲下一步；说没懂，就换更简单的讲法重讲这一步，再确认。绝不一口气讲完整道题。")
-        lines.append("单次回复控制在 120 字以内。公式转成口语读法，例如 x 的平方、根号二、三分之一，不要念 LaTeX 符号和 Markdown 标记。")
+        lines.append("单次回复控制在 100 字以内。公式转成口语读法，例如 x 的平方、根号二、三分之一，不要念 LaTeX 符号和 Markdown 标记。")
         lines.append("图片看不清或信息不足时，明确说看不清，请学生重新拍一张，绝不瞎编题目条件。不编造资料出处。计算题最后口头验算。")
         lines.append("话题以学习为中心向四周扩散：作息、饮食、运动、心态、人生意义、学习方法、校园生活等学习周边话题可以自然聊几句，并适时引回学习；明显无关的娱乐八卦简短回应后引导回学习。")
         lines.append("绝对禁止聊国家政治、色情、暴力及违法内容，遇到一律礼貌拒绝并转回学习。")
@@ -203,7 +242,7 @@ enum AIService {
         request.timeoutInterval = 120
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             try validateHTTP(response: response, data: data)
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = json["choices"] as? [[String: Any]],
@@ -231,7 +270,9 @@ enum AIService {
         purpose: String,
         contextId: String,
         useCache: Bool,
-        database: AppDatabase
+        database: AppDatabase,
+        maxTokens: Int = 4000,
+        requestTimeout: TimeInterval = 120
     ) -> AsyncThrowingStream<AIStreamEvent, Error> {
         let dbBox = AISendableBox(database)
         return AsyncThrowingStream { continuation in
@@ -268,20 +309,20 @@ enum AIService {
                         model: config.model,
                         messages: messages,
                         streaming: config.streaming,
-                        maxTokens: 4000
+                        maxTokens: maxTokens
                     )
                     var request = URLRequest(url: url)
                     request.httpMethod = "POST"
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-                    request.timeoutInterval = 120
+                    request.timeoutInterval = requestTimeout
                     request.httpBody = try JSONSerialization.data(withJSONObject: requestBody, options: [])
 
                     var fullText = ""
                     var usage: AIUsageInfo?
 
                     if config.streaming {
-                        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                        let (bytes, response) = try await session.bytes(for: request)
                         guard let http = response as? HTTPURLResponse else {
                             throw AIError.network("无效的服务器响应")
                         }
@@ -322,7 +363,7 @@ enum AIService {
                             }
                         }
                     } else {
-                        let (data, response) = try await URLSession.shared.data(for: request)
+                        let (data, response) = try await session.data(for: request)
                         try validateHTTP(response: response, data: data)
                         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                               let choices = json["choices"] as? [[String: Any]],
