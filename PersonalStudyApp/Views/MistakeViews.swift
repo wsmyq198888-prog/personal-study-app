@@ -701,6 +701,7 @@ struct MistakeDetailView: View {
     @State private var showRedo = false
     @State private var showCardEditor = false
     @State private var showSimilar = false
+    @State private var showVoiceTutor = false
     @State private var showDelete = false
     @State private var zoomImage: UIImage? = nil
     @State private var errorMessage: String? = nil
@@ -732,6 +733,7 @@ struct MistakeDetailView: View {
                         mistakeRedoButton
                         mistakeCardButton
                         mistakeSimilarButton
+                        mistakeVoiceButton
                         mistakeLogsCard
                     }
                 }
@@ -774,6 +776,15 @@ struct MistakeDetailView: View {
         }
         .sheet(isPresented: $showSimilar) {
             SimilarQuestionsView(mistake: mistake)
+        }
+        .fullScreenCover(isPresented: $showVoiceTutor) {
+            VoiceTutorView(
+                questionText: mistake.questionText,
+                imageData: mistake.imagePath.isEmpty ? nil : ImageStore.loadData(fileName: mistake.imagePath),
+                subject: Subject(rawValue: mistake.subjectRaw),
+                sourceMistakeId: mistake.id,
+                database: database
+            )
         }
         .sheet(isPresented: $showCardEditor) {
             KnowledgeCardEditorView(prefill: cardDraft) {
@@ -968,6 +979,23 @@ struct MistakeDetailView: View {
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(AppTheme.accent(colorScheme).opacity(0.12))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    private var mistakeVoiceButton: some View {
+        Button {
+            showVoiceTutor = true
+        } label: {
+            Label("语音讲题 · 像打电话一样讲", systemImage: "phone.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme))
                 )
         }
         .buttonStyle(PressableButtonStyle())

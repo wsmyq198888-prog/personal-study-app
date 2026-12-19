@@ -94,6 +94,7 @@ struct AskAIView: View {
     @State private var photoItem: PhotosPickerItem?
 
     @State private var showClearConfirm: Bool = false
+    @State private var showVoiceTutor: Bool = false
     @State private var showConfigAlert: Bool = false
     @FocusState private var inputFocused: Bool
     @State private var alertItem: AlertItem?
@@ -147,6 +148,15 @@ struct AskAIView: View {
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, newItem in
             handlePickedPhoto(newItem)
+        }
+        .fullScreenCover(isPresented: $showVoiceTutor) {
+            VoiceTutorView(
+                questionText: draftText,
+                imageData: pendingImageData,
+                subject: selectedSubject,
+                sourceMistakeId: nil,
+                database: database
+            )
         }
         .sheet(isPresented: $showSettings, onDismiss: {
             config = AIConfig.load()
@@ -302,6 +312,21 @@ struct AskAIView: View {
                     .padding(.vertical, 7)
                     .background(.ultraThinMaterial, in: Capsule())
                 }
+
+                Button {
+                    if config.isConfigured {
+                        showVoiceTutor = true
+                    } else {
+                        showConfigAlert = true
+                    }
+                } label: {
+                    Image(systemName: "phone.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(8)
+                        .background(AppTheme.accent(colorScheme), in: Circle())
+                }
+                .accessibilityLabel("语音讲题")
 
                 Button {
                     if !messages.isEmpty {

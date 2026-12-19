@@ -68,4 +68,7 @@ enum AISettingsKeys {
     static let lightAPIKey = "ai_light_api_key"
     static let lightModelName = "ai_light_model_name"
     static let streaming = "ai_streaming_enabled"
+    // 语音讲题：快速模型与朗读语速
+    static let voiceModelName = "ai_voice_model_name"
+    static let voiceRate = "ai_voice_rate"
 }

@@ -10,6 +10,8 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.modelName) private var modelName = "gemini-3.5-flash"
     @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
     @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
+    @AppStorage(AISettingsKeys.voiceModelName) private var voiceModelName = ""
+    @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.52
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
     @AppStorage(ReviewSettingsKeys.reminderHour) private var reminderHour = 20
@@ -216,6 +218,39 @@ struct SettingsView: View {
                     }
 
                     Text("与主模型共用接口地址；留空则全部用主模型。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("语音讲题") {
+                    Menu {
+                        Button("自动（轻量模型优先）") { voiceModelName = "" }
+                        Divider()
+                        ForEach(AIService.lightModelPresets) { preset in
+                            Button("\(preset.name) · \(preset.priceLabel)") {
+                                voiceModelName = preset.name
+                            }
+                        }
+                        Divider()
+                        ForEach(AIService.mainModelPresets) { preset in
+                            Button("\(preset.name) · \(preset.priceLabel)") {
+                                voiceModelName = preset.name
+                            }
+                        }
+                    } label: {
+                        LabeledContent("语音模型") {
+                            Text(voiceModelName.isEmpty ? "自动（快速）" : voiceModelName)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("朗读语速") {
+                            Text(voiceRate < 0.47 ? "慢" : (voiceRate > 0.57 ? "快" : "适中"))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $voiceRate, in: 0.38...0.62, step: 0.01)
+                    }
+                    Text("语音讲题默认用快速模型保证反应，带图的第一轮用主模型看图。讲几步会停下来问你懂了没有，你随时开口或点「打断」就能打断。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
