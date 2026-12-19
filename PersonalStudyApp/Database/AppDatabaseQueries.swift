@@ -232,7 +232,7 @@ extension AppDatabase {
     /// 单事务内按主键查存（主键唯一键兜底），已存在返回 false 不覆盖、不重复。
     func saveMistakeIdempotent(_ mistake: Mistake) throws -> Bool {
         let enrolled = enrolledForToday(mistake)
-        try write { db in
+        return try write { db in
             if try Mistake.fetchOne(db, key: enrolled.id) != nil {
                 return false
             }
