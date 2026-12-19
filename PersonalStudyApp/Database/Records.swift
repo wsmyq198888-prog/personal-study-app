@@ -60,6 +60,8 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
     // Agent 自动整理（v10）：摘要与整理时间，旧备份无此字段默认空
     var agentSummary: String = ""
     var agentOrganizedAt: Date?
+    // 阶段2·内容可信（v13）：教辅章节映射到课标主树节点 ID 列表
+    var mappedNodeIdsJSON: String = "[]"
 
     init(
         id: String = UUID().uuidString,
@@ -100,11 +102,12 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         agentSummary = try c.decodeIfPresent(String.self, forKey: .agentSummary) ?? ""
         agentOrganizedAt = try c.decodeIfPresent(Date.self, forKey: .agentOrganizedAt)
+        mappedNodeIdsJSON = try c.decodeIfPresent(String.self, forKey: .mappedNodeIdsJSON) ?? "[]"
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, subjectRaw, grade, chapter, sourceType, tagsJSON, urlString, createdAt, updatedAt
-        case agentSummary, agentOrganizedAt
+        case agentSummary, agentOrganizedAt, mappedNodeIdsJSON
     }
 
     var tags: [String] {
@@ -197,6 +200,14 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
     var solutionMethodsText: String = ""
     var agentSourceRefsJSON: String = "[]"
     var agentAnalyzedAt: Date?
+    // 阶段2·内容可信（v13）：题型/难度/主次考点（课标树 ID）/核验状态/易错点/归类状态
+    var questionType: String = ""
+    var difficulty: Int = 0
+    var primaryNodeId: String = ""
+    var secondaryNodeIdsJSON: String = "[]"
+    var verifyStatus: String = VerifyStatus.confirmed.rawValue
+    var pitfallsText: String = ""
+    var classifyState: String = ""
 
     init(
         id: String = UUID().uuidString,
@@ -315,6 +326,13 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         solutionMethodsText = try c.decodeIfPresent(String.self, forKey: .solutionMethodsText) ?? ""
         agentSourceRefsJSON = try c.decodeIfPresent(String.self, forKey: .agentSourceRefsJSON) ?? "[]"
         agentAnalyzedAt = try c.decodeIfPresent(Date.self, forKey: .agentAnalyzedAt)
+        questionType = try c.decodeIfPresent(String.self, forKey: .questionType) ?? ""
+        difficulty = try c.decodeIfPresent(Int.self, forKey: .difficulty) ?? 0
+        primaryNodeId = try c.decodeIfPresent(String.self, forKey: .primaryNodeId) ?? ""
+        secondaryNodeIdsJSON = try c.decodeIfPresent(String.self, forKey: .secondaryNodeIdsJSON) ?? "[]"
+        verifyStatus = try c.decodeIfPresent(String.self, forKey: .verifyStatus) ?? VerifyStatus.confirmed.rawValue
+        pitfallsText = try c.decodeIfPresent(String.self, forKey: .pitfallsText) ?? ""
+        classifyState = try c.decodeIfPresent(String.self, forKey: .classifyState) ?? ""
     }
 
     enum CodingKeys: String, CodingKey {
@@ -325,6 +343,8 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
         case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
         case myProcessText, solutionMethodsText, agentSourceRefsJSON, agentAnalyzedAt
+        case questionType, difficulty, primaryNodeId, secondaryNodeIdsJSON, verifyStatus
+        case pitfallsText, classifyState
     }
 
     var tags: [String] {
@@ -1033,6 +1053,8 @@ struct AgentPageIndex: Codable, FetchableRecord, PersistableRecord, Identifiable
     var summary: String = ""
     var examplesText: String = ""
     var updatedAt: Date = Date()
+    // 阶段2（v13）：本页教辅内容映射到的课标节点 ID 列表
+    var mappedNodeIdsJSON: String = "[]"
 
     var knowledgePoints: [String] {
         get { decodeKnowledgePoints(knowledgePointsJSON) }
@@ -1102,6 +1124,13 @@ struct BankQuestion: Codable, FetchableRecord, PersistableRecord, Identifiable, 
     var reviewCount: Int = 0
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    // 阶段2·内容可信（v13）：AI 入库默认待核验
+    var questionType: String = ""
+    var primaryNodeId: String = ""
+    var secondaryNodeIdsJSON: String = "[]"
+    var verifyStatus: String = VerifyStatus.pending.rawValue
+    var pitfallsText: String = ""
+    var classifyState: String = ""
 
     var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
     var knowledgePoints: [String] {
@@ -1126,6 +1155,9 @@ struct KnowledgeBaseEntry: Codable, FetchableRecord, PersistableRecord, Identifi
     var sourcePageIndex: Int = 0
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    // 阶段2·内容可信（v13）：映射课标节点 + AI 入库默认待核验
+    var mappedNodeId: String = ""
+    var verifyStatus: String = VerifyStatus.pending.rawValue
 
     var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
     var knowledgePoints: [String] {

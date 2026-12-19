@@ -1143,11 +1143,14 @@ struct ExamSplitView: View {
         let systemPrompt = "你是试卷切题助手，只输出 JSON"
         let userPrompt = """
         请识别整页试卷的每一道题（选择题、填空题、解答题都算，选择题题干要包含选项）。只输出严格 JSON，不要输出 JSON 以外的任何内容。
+        \(FourStagePrompt.recognition)
+        【阶段2·分类】每题给出科目、题型、难度与知识点；知识点只写名称，考点归类由程序按课标树本地匹配，不确定的知识点留空，不要编造。
+        \(FourStagePrompt.validation)
 
         JSON 结构：
-        {"questions":[{"number":"1","text":"题干全文，公式用 LaTeX $...$","x":0.05,"y":0.10,"w":0.90,"h":0.18,"subject":"数学","knowledgePoint":"知识点"}]}
+        {"questions":[{"number":"1","text":"题干全文，公式用 LaTeX $...$，看不清处标 unknown","x":0.05,"y":0.10,"w":0.90,"h":0.18,"subject":"数学","questionType":"选择题","difficulty":3,"knowledgePoint":"知识点"}]}
 
-        x/y/w/h 为相对整页宽高的归一化坐标，x,y 是左上角。subject 使用以下之一：语文、数学、英语、物理、化学、生物。
+        x/y/w/h 为相对整页宽高的归一化坐标，x,y 是左上角。subject 使用以下之一：语文、数学、英语、物理、化学、生物。questionType 只能是：\(QuestionTypeOptions.all.joined(separator: "、"))。difficulty 填 1-5。印刷题干与学生笔迹/教师批注分开，笔迹不混入题干。
         """
 
         let messages: [AIChatMessage] = [
@@ -1284,6 +1287,8 @@ struct ExamSplitView: View {
             )
 
             let knowledgePoint = (question["knowledgePoint"] as? String) ?? ""
+            let questionType = QuestionTypeOptions.normalized(question["questionType"] as? String)
+            let difficultyValue = (question["difficulty"] as? NSNumber)?.intValue ?? 0
 
             result.append(
                 SplitItem(
@@ -1294,6 +1299,8 @@ struct ExamSplitView: View {
                     subject: subject,
                     knowledgePoint: knowledgePoint,
                     errorReason: .other,
+                    questionType: questionType,
+                    difficulty: min(5, max(0, difficultyValue)),
                     selected: true,
                     pageIndex: pageIndex,
                     croppedImage: nil
@@ -1648,6 +1655,16 @@ struct ExamSplitView: View {
                 mistake.sourceMaterialId = pageRef.materialId
                 mistake.sourcePageId = pageRef.pageId
                 mistake.wrongCount = 1
+                // 阶段2：切题 AI 内容默认待核验，考点本地匹配课标树（不烧额度）
+                mistake.questionType = item.questionType
+                mistake.difficulty = item.difficulty
+                let localMatch = KnowledgeTree.localMatch(
+                    database: database, subject: item.subject,
+                    text: item.text, knowledgePoints: knowledgePoints)
+                mistake.primaryNodeId = localMatch.primary
+                mistake.secondaryNodeIds = localMatch.secondary
+                mistake.classifyState = localMatch.primary.isEmpty ? "待归类" : "已归类"
+                mistake.verifyStatus = VerifyStatus.pending.rawValue
                 mistake.intervalDays = 1
                 mistake.nextReviewDate = Calendar.current.date(
                     byAdding: .day,
@@ -1706,6 +1723,8 @@ struct ExamSplitView: View {
         var subject: Subject
         var knowledgePoint: String
         var errorReason: ErrorReason
+        var questionType: String = ""
+        var difficulty: Int = 0
         var selected: Bool
         var pageIndex: Int
         var croppedImage: UIImage?

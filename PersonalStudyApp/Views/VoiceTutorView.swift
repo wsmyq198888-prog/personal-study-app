@@ -823,6 +823,13 @@ final class VoiceTutorController: NSObject, ObservableObject {
             explanationText: explanation
         )
         mistake.reflection = "语音讲题记录\n" + transcriptText
+        // 阶段2：语音 AI 讲解存错题默认待核验，考点本地匹配
+        mistake.verifyStatus = VerifyStatus.pending.rawValue
+        let voiceMatch = KnowledgeTree.localMatch(
+            database: database, subject: subject ?? .math, text: questionText)
+        mistake.primaryNodeId = voiceMatch.primary
+        mistake.secondaryNodeIds = voiceMatch.secondary
+        mistake.classifyState = voiceMatch.primary.isEmpty ? "待归类" : "已归类"
         if let imageData, let path = try? ImageStore.save(imageData) {
             mistake.imagePath = path
         }

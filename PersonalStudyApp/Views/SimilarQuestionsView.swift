@@ -45,7 +45,13 @@ struct SimilarQuestionsView: View {
 
     private let difficultyOptions = ["同等", "稍难"]
 
-    private static let systemPrompt = "你是一位资深的高中出题老师，只能出高中范围内的同类变式题。所有数学公式必须使用 LaTeX，行内公式用 $...$ 包裹。你只输出 JSON，不要输出任何其他文字、解释或 markdown 代码块标记。"
+    private static let systemPrompt = """
+    你是一位资深的高中出题老师，只能出高中范围内的同类变式题。所有数学公式必须使用 LaTeX，行内公式用 $...$ 包裹。你只输出 JSON，不要输出任何其他文字、解释或 markdown 代码块标记。
+    \(FourStagePrompt.recognition)
+    \(FourStagePrompt.explanation)
+    \(FourStagePrompt.validation)
+    变式题必须考查与原题相同的主考点，答案先独立验算再输出；原题条件不足时不要编造变式，输出 {"questions":[]}。
+    """
 
     // MARK: - Init
 
@@ -518,7 +524,7 @@ struct SimilarQuestionsView: View {
 
         请基于以上信息生成 \(requestedCount) 道难度为「\(difficultyText)」的同类变式题：更换数字、情境或问法，但考查同一知识点，并针对学生的错因设置陷阱或强化训练。
         严格只输出 JSON，不要输出任何解释或代码块标记：
-        {"questions":[{"question":"题干含选项","answer":"最终答案","explanation":"解析步骤"}]}
+        {"questions":[{"question":"题干含选项","answer":"最终答案","explanation":"解析步骤，含易错点提示"}]}
         """
 
         var messages: [AIChatMessage] = [
@@ -647,7 +653,7 @@ struct SimilarQuestionsView: View {
         \(avoid.question)
 
         严格只输出 JSON，不要输出任何解释或代码块标记：
-        {"questions":[{"question":"题干含选项","answer":"最终答案","explanation":"解析步骤"}]}
+        {"questions":[{"question":"题干含选项","answer":"最终答案","explanation":"解析步骤，含易错点提示"}]}
         """
 
         let messages: [AIChatMessage] = [
@@ -757,6 +763,15 @@ struct SimilarQuestionsView: View {
         newMistake.intervalDays = 1
         newMistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
         newMistake.wrongCount = (rating == .wrong) ? 1 : 0
+        // 阶段2：变式题 AI 生成默认待核验（独立做对转已确认），继承原题考点
+        newMistake.questionType = mistake.questionType
+        newMistake.difficulty = mistake.difficulty
+        newMistake.primaryNodeId = mistake.primaryNodeId
+        newMistake.secondaryNodeIdsJSON = mistake.secondaryNodeIdsJSON
+        newMistake.classifyState = mistake.classifyState
+        newMistake.pitfallsText = mistake.pitfallsText
+        newMistake.verifyStatus = rating == .independent
+            ? VerifyStatus.confirmed.rawValue : VerifyStatus.pending.rawValue
 
         do {
             try database.saveMistake(newMistake)

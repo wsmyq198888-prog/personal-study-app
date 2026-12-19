@@ -54,6 +54,13 @@ struct MistakeEditorView: View {
     @State private var knowledgePointsText: String
     @State private var mastery: MasteryStatus
     @State private var reflection: String
+    // 阶段2·内容可信：全字段可改（题型/难度/主次考点/易错点）
+    @State private var questionType: String
+    @State private var difficulty: Int
+    @State private var primaryNodeId: String
+    @State private var secondaryNodeIds: [String]
+    @State private var pitfallsText: String
+    @State private var showSecondaryPicker = false
 
     @State private var currentImage: UIImage?
     @State private var didLoadImage = false
@@ -91,6 +98,11 @@ struct MistakeEditorView: View {
         _knowledgePointsText = State(initialValue: (existing?.knowledgePoints ?? []).joined(separator: "，"))
         _mastery = State(initialValue: existing?.mastery ?? .notMastered)
         _reflection = State(initialValue: existing?.reflection ?? "")
+        _questionType = State(initialValue: existing?.questionType ?? "")
+        _difficulty = State(initialValue: existing?.difficulty ?? 0)
+        _primaryNodeId = State(initialValue: existing?.primaryNodeId ?? "")
+        _secondaryNodeIds = State(initialValue: existing?.secondaryNodeIds ?? [])
+        _pitfallsText = State(initialValue: existing?.pitfallsText ?? "")
         _oldImagePath = State(initialValue: existing?.imagePath ?? "")
     }
 
@@ -102,6 +114,7 @@ struct MistakeEditorView: View {
                 questionSection
                 answerSection
                 reasonSection
+                classificationSection
                 reflectionSection
             }
             .scrollContentBackground(.hidden)
@@ -125,6 +138,10 @@ struct MistakeEditorView: View {
             }
             .sheet(item: $activeSheet) { sheet in
                 sheetContent(sheet)
+            }
+            .sheet(isPresented: $showSecondaryPicker) {
+                SecondaryNodePickerView(subject: subject, secondaryNodeIds: $secondaryNodeIds)
+                    .environmentObject(database)
             }
             .sheet(item: Binding(
                 get: { agentIntakeMistakeId.map { AgentIntakeItem(id: $0) } },
@@ -304,6 +321,48 @@ struct MistakeEditorView: View {
             Picker("掌握状态", selection: $mastery) {
                 ForEach(MasteryStatus.allCases, id: \.self) { item in
                     Text(item.rawValue).tag(item)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var classificationSection: some View {
+        Section("分类与核验（校正后标已纠错并记纠偏）") {
+            Picker("题型", selection: $questionType) {
+                Text("未定").tag("")
+                ForEach(QuestionTypeOptions.all, id: \.self) { item in
+                    Text(item).tag(item)
+                }
+            }
+            Picker("难度", selection: $difficulty) {
+                Text("未定").tag(0)
+                ForEach(1...5, id: \.self) { value in
+                    Text("\(value) 星").tag(value)
+                }
+            }
+            PrimaryNodePicker(subject: subject, primaryNodeId: $primaryNodeId)
+            Button {
+                showSecondaryPicker = true
+            } label: {
+                HStack {
+                    Text("次考点（最多3个）")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(secondaryNodeIds.isEmpty ? "未选" : "已选 \(secondaryNodeIds.count) 个")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("易错点提示").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $pitfallsText)
+                    .frame(minHeight: 50)
+            }
+            if let existing {
+                HStack {
+                    Text("核验状态")
+                    Spacer()
+                    VerifyBadge(status: existing.verifyStatusEnum)
                 }
             }
         }
@@ -506,6 +565,32 @@ struct MistakeEditorView: View {
         mistake.reflection = reflection
         mistake.tagsJSON = encodeJSON(parseList(tagsText))
         mistake.imagePath = newImagePath
+        mistake.questionType = questionType
+        mistake.difficulty = difficulty
+        mistake.primaryNodeId = primaryNodeId
+        mistake.secondaryNodeIds = secondaryNodeIds.filter { $0 != primaryNodeId }
+        mistake.pitfallsText = pitfallsText
+        mistake.classifyState = primaryNodeId.isEmpty ? "待归类" : "已归类"
+        // 阶段2：用户校正已有题 → 记纠偏 + 标已纠错；手动新录入 → 已确认
+        var correctionPairs: [(field: String, old: String, new: String)] = []
+        if let existing {
+            correctionPairs = [
+                ("科目", existing.subjectRaw, mistake.subjectRaw),
+                ("知识点", existing.knowledgePoints.joined(separator: "、"), mistake.knowledgePoints.joined(separator: "、")),
+                ("错因", existing.errorReasonRaw, mistake.errorReasonRaw),
+                ("题型", existing.questionType, mistake.questionType),
+                ("难度", "\(existing.difficulty)", "\(mistake.difficulty)"),
+                ("主考点", existing.primaryNodeId, mistake.primaryNodeId),
+                ("题干", existing.questionText, mistake.questionText),
+                ("答案", existing.correctAnswer, mistake.correctAnswer),
+                ("解析", existing.explanationText, mistake.explanationText)
+            ].filter { $0.old != $0.new }
+            if !correctionPairs.isEmpty {
+                mistake.verifyStatus = VerifyStatus.corrected.rawValue
+            }
+        } else {
+            mistake.verifyStatus = VerifyStatus.confirmed.rawValue
+        }
 
         do {
             if existing == nil {
@@ -531,6 +616,12 @@ struct MistakeEditorView: View {
                 ImageStore.delete(fileName: oldImagePath)
             }
 
+            for pair in correctionPairs {
+                KnowledgeTree.recordCorrection(
+                    database: database, entityKind: "mistake", entityId: mistake.id,
+                    field: pair.field, oldValue: pair.old, newValue: pair.new,
+                    questionSummary: mistake.questionText, subjectRaw: mistake.subjectRaw)
+            }
             database.bumpDataVersion()
             DiagnosticLog.record(database: database, taskId: "mistake-\(mistake.id)",
                                  stage: existing == nil ? "错题录入完成" : "错题编辑完成",
@@ -888,11 +979,52 @@ struct MistakeDetailView: View {
                 HStack(spacing: 8) {
                     SubjectBadge(subject: mistake.subject)
                     MasteryBadge(status: mistake.mastery, subject: mistake.subject)
+                    VerifyBadge(status: mistake.verifyStatusEnum)
                     Spacer()
                 }
                 Text(mistake.errorReason.rawValue)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                // 阶段2：题型/难度/考点路径/来源/日期齐全
+                Text(mistakeClassifyLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(KnowledgeTree.pathText(database: database, nodeId: mistake.primaryNodeId))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !mistake.secondaryNodeIds.isEmpty {
+                    Text("次考点：" + mistake.secondaryNodeIds.map {
+                        KnowledgeTree.node(database: database, id: $0)?.name ?? $0
+                    }.joined(separator: "、"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(mistakeSourceLine)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !mistake.pitfallsText.isEmpty {
+                    Text("易错点：\(mistake.pitfallsText)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                HStack(spacing: 10) {
+                    if mistake.verifyStatusEnum == .pending {
+                        Button {
+                            ContentTrustActions.confirmMistake(database: database, mistakeId: mistake.id)
+                            refresh()
+                        } label: {
+                            Label("确认解析无误", systemImage: "checkmark.seal")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button {
+                        showEdit = true
+                    } label: {
+                        Label("一键校正", systemImage: "pencil.and.list.clipboard")
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .font(.caption)
                 if !mistake.tags.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -1115,6 +1247,34 @@ struct MistakeDetailView: View {
             return "已掌握 · \(mistakeFormatMonthDay(mistake.nextReviewDate))巩固"
         }
         return "下次复习 \(mistakeFormatMonthDay(mistake.nextReviewDate))"
+    }
+
+    private var mistakeClassifyLine: String {
+        var parts: [String] = []
+        if !mistake.questionType.isEmpty { parts.append(mistake.questionType) }
+        if mistake.difficulty > 0 { parts.append("难度 \(mistake.difficulty) 星") }
+        if !mistake.chapter.isEmpty { parts.append(mistake.chapter) }
+        if !mistake.knowledgePoints.isEmpty {
+            parts.append(mistake.knowledgePoints.joined(separator: "、"))
+        }
+        return parts.isEmpty ? "题型/难度未定" : parts.joined(separator: " · ")
+    }
+
+    private var mistakeSourceLine: String {
+        var source = "来源：手动录入"
+        if mistake.sourceMaterialId != nil {
+            source = "来源：资料/试卷"
+        } else if mistake.tags.contains("试卷切题") {
+            source = "来源：试卷切题"
+        }
+        var line = source + " · 录入 " + mistakeFormatDateTime(mistake.createdAt)
+        if let analyzed = mistake.agentAnalyzedAt {
+            line += " · AI 分析 " + mistakeFormatDateTime(analyzed)
+        }
+        if let last = mistake.lastReviewDate {
+            line += " · 上次复习 " + mistakeFormatDateTime(last)
+        }
+        return line
     }
 
     private var mistakeStatsText: String {

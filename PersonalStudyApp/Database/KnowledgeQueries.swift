@@ -24,6 +24,8 @@ struct KnowledgePointStat: Identifiable, Equatable {
     let lastWrongDate: Date?
     let topErrorReasonRaw: String?
     let weaknessScore: Double
+    // 阶段2：待核验错题单列，不计入掌握度/薄弱分
+    var pendingVerifyCount: Int = 0
 }
 
 private enum KnowledgeSupport {
@@ -175,8 +177,11 @@ private enum KnowledgeSupport {
             let ms = mistakeMap[key] ?? []
             let cs = cardMap[key] ?? []
 
-            let notMastered = ms.filter { $0.masteryRaw != MasteryStatus.mastered.rawValue }.count
-            let totalWrong = ms.reduce(0) { $0 + $1.wrongCount }
+            // 阶段2：待核验的 AI 内容不污染掌握度与薄弱分，只单列计数
+            let confirmedMs = ms.filter { $0.verifyStatus != VerifyStatus.pending.rawValue }
+            let pendingCount = ms.count - confirmedMs.count
+            let notMastered = confirmedMs.filter { $0.masteryRaw != MasteryStatus.mastered.rawValue }.count
+            let totalWrong = confirmedMs.reduce(0) { $0 + $1.wrongCount }
             let cardCount = cs.count
 
             var lastWrong: Date?
@@ -187,13 +192,13 @@ private enum KnowledgeSupport {
                 }
             }
 
-            let hasRecent = ms.contains { m in
+            let hasRecent = confirmedMs.contains { m in
                 let d = lastWrongByMistake[m.id] ?? m.createdAt
                 return d >= sevenDaysAgo
             }
 
             var reasonCounts: [String: Int] = [:]
-            for m in ms {
+            for m in confirmedMs {
                 reasonCounts[m.errorReasonRaw, default: 0] += 1
             }
             let topReason = ErrorReason.allCases
@@ -215,7 +220,8 @@ private enum KnowledgeSupport {
                 cardCount: cardCount,
                 lastWrongDate: lastWrong,
                 topErrorReasonRaw: topReason,
-                weaknessScore: score
+                weaknessScore: score,
+                pendingVerifyCount: pendingCount
             ))
         }
 

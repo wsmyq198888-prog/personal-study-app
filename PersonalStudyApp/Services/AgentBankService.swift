@@ -333,8 +333,8 @@ final class AgentBankCenter: ObservableObject {
             }
             if exists { continue }
 
-            let difficulty = min(5, max(1, mistake.wrongCount))
-            let question = BankQuestion(
+            let difficulty = mistake.difficulty > 0 ? mistake.difficulty : min(5, max(1, mistake.wrongCount))
+            var question = BankQuestion(
                 id: UUID().uuidString,
                 subjectRaw: mistake.subjectRaw,
                 unit: mistake.chapter,
@@ -360,6 +360,13 @@ final class AgentBankCenter: ObservableObject {
                 createdAt: Date(),
                 updatedAt: Date()
             )
+            // 阶段2：错题入题库带上题型/主次考点/易错点，核验状态随错题
+            question.questionType = mistake.questionType
+            question.primaryNodeId = mistake.primaryNodeId
+            question.secondaryNodeIdsJSON = mistake.secondaryNodeIdsJSON
+            question.pitfallsText = mistake.pitfallsText
+            question.classifyState = mistake.classifyState
+            question.verifyStatus = mistake.verifyStatus
 
             try database.agentWrite { db in
                 try question.insert(db)
@@ -427,14 +434,25 @@ final class AgentBankCenter: ObservableObject {
             "【第\(page.pageIndex + 1)页 pageIndex=\(page.pageIndex)】\n\(pageBody(page))"
         }.joined(separator: "\n\n")
 
+        // 阶段2：本地召回候选考点，提取题目只能从候选 ID 选主/次考点
+        let extractCandidates = KnowledgeTree.candidates(
+            database: database, subject: material.subject,
+            text: material.title + " " + material.chapter + " " + String(pageText.prefix(2000)))
+        let extractCandidateText = KnowledgeTree.candidatePromptText(
+            database: database, candidates: extractCandidates)
+
         let prompt = """
         你是教辅资料结构化提取助手。请从资料文本中提取全部例题、习题与知识条目。
+        \(FourStagePrompt.recognition)
+        \(FourStagePrompt.classification(candidatesText: extractCandidateText, correctionsText: KnowledgeTree.correctionsPrompt(database: database, subject: material.subject)))
+        \(FourStagePrompt.validation)
         只输出合法 JSON，不要 Markdown，不要解释。格式：
-        {"questions":[{"questionText":"","unit":"","chapter":"","knowledgePoints":[],"difficulty":3,"pageIndex":0}],"knowledge":[{"unit":"","section":"","title":"","content":"","knowledgePoints":[],"pageIndex":0}]}
+        {"questions":[{"questionText":"","unit":"","chapter":"","knowledgePoints":[],"questionType":"题型枚举之一","difficulty":3,"primaryNodeId":"候选ID或unmatched","secondaryNodeIds":[],"pageIndex":0}],"knowledge":[{"unit":"","section":"","title":"","content":"","knowledgePoints":[],"mappedNodeId":"候选ID或空","pageIndex":0}]}
         规则：
-        1. 例题和习题尽量完整提取（包括课后练习、思考题），pageIndex 必须照抄文本标注里的 pageIndex 数值，不得编造。
-        2. 知识条目严格按单元/小结组织，重点内容整理成条目，不要漏掉正文知识点。
-        3. 科目：\(material.subjectRaw)；年级：\(material.grade)；标题：\(material.title)。
+        1. 例题和习题尽量完整提取（包括课后练习、思考题），pageIndex 必须照抄文本标注里的 pageIndex 数值，不得编造；题干忠实还原，看不清标 unknown。
+        2. 知识条目严格按单元/小结组织，重点内容整理成条目，不要漏掉正文知识点；mappedNodeId 把教辅小节映射到候选节点，无合适填空。
+        3. questionType 只能是：\(QuestionTypeOptions.all.joined(separator: "、"))；difficulty 填 1-5。
+        4. 科目：\(material.subjectRaw)；年级：\(material.grade)；标题：\(material.title)。
         资料文本：
         \(pageText)
         """
@@ -514,7 +532,7 @@ final class AgentBankCenter: ObservableObject {
             if exists { continue }
 
             let page = pageByIndex[pageIndex]
-            let question = BankQuestion(
+            var question = BankQuestion(
                 id: UUID().uuidString,
                 subjectRaw: material.subjectRaw,
                 unit: item.unit ?? "",
@@ -540,6 +558,15 @@ final class AgentBankCenter: ObservableObject {
                 createdAt: Date(),
                 updatedAt: Date()
             )
+            // 阶段2：候选 ID 校验，unmatched 进待归类；AI 入库默认待核验
+            let validated = KnowledgeTree.validated(
+                database: database, primary: item.primaryNodeId,
+                secondary: item.secondaryNodeIds ?? [], candidates: extractCandidates)
+            question.questionType = QuestionTypeOptions.normalized(item.questionType)
+            question.primaryNodeId = validated.primary
+            question.secondaryNodeIds = validated.secondary
+            question.classifyState = validated.primary.isEmpty ? "待归类" : "已归类"
+            question.verifyStatus = VerifyStatus.pending.rawValue
 
             try database.agentWrite { db in
                 try question.insert(db)
@@ -567,7 +594,7 @@ final class AgentBankCenter: ObservableObject {
             if exists { continue }
 
             let page = pageByIndex[pageIndex]
-            let entry = KnowledgeBaseEntry(
+            var entry = KnowledgeBaseEntry(
                 id: UUID().uuidString,
                 subjectRaw: material.subjectRaw,
                 unit: item.unit ?? "",
@@ -582,6 +609,18 @@ final class AgentBankCenter: ObservableObject {
                 createdAt: Date(),
                 updatedAt: Date()
             )
+            // 阶段2：知识库条目映射课标节点（校验 ID）+ 默认待核验
+            let mappedId = (item.mappedNodeId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if extractCandidates.contains(where: { $0.id == mappedId }),
+               KnowledgeTree.nodeExists(database: database, id: mappedId) {
+                entry.mappedNodeId = mappedId
+            } else {
+                entry.mappedNodeId = KnowledgeTree.localMapNode(
+                    database: database, subject: material.subject,
+                    text: title + " " + (item.unit ?? "") + " " + (item.section ?? ""),
+                    knowledgePoints: item.knowledgePoints ?? [])
+            }
+            entry.verifyStatus = VerifyStatus.pending.rawValue
 
             try database.agentWrite { db in
                 try entry.insert(db)
@@ -629,9 +668,19 @@ final class AgentBankCenter: ObservableObject {
                     isFailed: false
                 )
 
+                // 阶段2：详解前本地召回候选，顺带补题型/难度/主次考点
+                let explainCandidates = KnowledgeTree.candidates(
+                    database: database, subject: question.subject,
+                    text: question.questionText, knowledgePoints: question.knowledgePoints)
+                let explainCandidateText = KnowledgeTree.candidatePromptText(
+                    database: database, candidates: explainCandidates)
                 let prompt = """
-                请为下面题目给出答案、详细解析和多解法。只输出合法 JSON：
-                {"correctAnswer":"","explanation":"","methods":"多解法文本"}
+                请为下面题目给出答案、标准解析、易错点提示和多解法。
+                \(FourStagePrompt.explanation)
+                \(FourStagePrompt.classification(candidatesText: explainCandidateText, correctionsText: KnowledgeTree.correctionsPrompt(database: database, subject: question.subject)))
+                \(FourStagePrompt.validation)
+                只输出合法 JSON：
+                {"correctAnswer":"","explanation":"","pitfalls":"易错点提示","methods":"多解法文本","questionType":"题型枚举之一","difficulty":3,"primaryNodeId":"候选ID或unmatched","secondaryNodeIds":[]}
                 题目：\(question.questionText)
                 知识点：\(question.knowledgePoints.joined(separator: "、"))
                 错因/提示：\(question.errorReasonRaw)
@@ -669,6 +718,29 @@ final class AgentBankCenter: ObservableObject {
                 }
                 updated.explanationText = "【AI生成】\(payload.explanation ?? "")"
                 updated.methodsText = payload.methods ?? updated.methodsText
+                // 阶段2：补易错点/题型/难度/主次考点；AI 详解默认待核验（已纠错不降级）
+                if let pitfalls = payload.pitfalls?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !pitfalls.isEmpty, updated.pitfallsText.isEmpty {
+                    updated.pitfallsText = pitfalls
+                }
+                let parsedType = QuestionTypeOptions.normalized(payload.questionType)
+                if !parsedType.isEmpty && updated.questionType.isEmpty {
+                    updated.questionType = parsedType
+                }
+                if let difficulty = payload.difficulty {
+                    updated.difficulty = min(5, max(1, difficulty))
+                }
+                if updated.primaryNodeId.isEmpty {
+                    let validated = KnowledgeTree.validated(
+                        database: database, primary: payload.primaryNodeId,
+                        secondary: payload.secondaryNodeIds ?? [], candidates: explainCandidates)
+                    updated.primaryNodeId = validated.primary
+                    updated.secondaryNodeIds = validated.secondary
+                    updated.classifyState = validated.primary.isEmpty ? "待归类" : "已归类"
+                }
+                if updated.verifyStatus != VerifyStatus.corrected.rawValue {
+                    updated.verifyStatus = VerifyStatus.pending.rawValue
+                }
                 updated.updatedAt = Date()
 
                 try database.agentWrite { db in
@@ -753,7 +825,13 @@ private struct ExtractedQuestion: Decodable {
     let knowledgePoints: [String]?
     let difficulty: Int?
     let pageIndex: Int?
-    private enum CodingKeys: String, CodingKey { case questionText, unit, chapter, knowledgePoints, difficulty, pageIndex }
+    let questionType: String?
+    let primaryNodeId: String?
+    let secondaryNodeIds: [String]?
+    private enum CodingKeys: String, CodingKey {
+        case questionText, unit, chapter, knowledgePoints, difficulty, pageIndex
+        case questionType, primaryNodeId, secondaryNodeIds
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         questionText = try? c.decode(String.self, forKey: .questionText)
@@ -762,6 +840,9 @@ private struct ExtractedQuestion: Decodable {
         knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values
         difficulty = (try? c.decode(FlexInt.self, forKey: .difficulty))?.value
         pageIndex = (try? c.decode(FlexInt.self, forKey: .pageIndex))?.value
+        questionType = try? c.decode(String.self, forKey: .questionType)
+        primaryNodeId = try? c.decode(String.self, forKey: .primaryNodeId)
+        secondaryNodeIds = (try? c.decode(FlexStringArray.self, forKey: .secondaryNodeIds))?.values
     }
 }
 
@@ -772,7 +853,8 @@ private struct ExtractedKnowledge: Decodable {
     let content: String?
     let knowledgePoints: [String]?
     let pageIndex: Int?
-    private enum CodingKeys: String, CodingKey { case unit, section, title, content, knowledgePoints, pageIndex }
+    let mappedNodeId: String?
+    private enum CodingKeys: String, CodingKey { case unit, section, title, content, knowledgePoints, pageIndex, mappedNodeId }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         unit = try? c.decode(String.self, forKey: .unit)
@@ -781,6 +863,7 @@ private struct ExtractedKnowledge: Decodable {
         content = try? c.decode(String.self, forKey: .content)
         knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values
         pageIndex = (try? c.decode(FlexInt.self, forKey: .pageIndex))?.value
+        mappedNodeId = try? c.decode(String.self, forKey: .mappedNodeId)
     }
 }
 
@@ -788,6 +871,26 @@ private struct ExplainPayload: Decodable {
     let correctAnswer: String?
     let explanation: String?
     let methods: String?
+    let pitfalls: String?
+    let questionType: String?
+    let difficulty: Int?
+    let primaryNodeId: String?
+    let secondaryNodeIds: [String]?
+    private enum CodingKeys: String, CodingKey {
+        case correctAnswer, explanation, methods, pitfalls
+        case questionType, difficulty, primaryNodeId, secondaryNodeIds
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        correctAnswer = try? c.decode(String.self, forKey: .correctAnswer)
+        explanation = try? c.decode(String.self, forKey: .explanation)
+        methods = try? c.decode(String.self, forKey: .methods)
+        pitfalls = try? c.decode(String.self, forKey: .pitfalls)
+        questionType = try? c.decode(String.self, forKey: .questionType)
+        difficulty = (try? c.decode(FlexInt.self, forKey: .difficulty))?.value
+        primaryNodeId = try? c.decode(String.self, forKey: .primaryNodeId)
+        secondaryNodeIds = (try? c.decode(FlexStringArray.self, forKey: .secondaryNodeIds))?.values
+    }
 }
 
 extension AppDatabase {
@@ -816,6 +919,18 @@ extension AppDatabase {
             sql += " ORDER BY updatedAt DESC"
             return try BankQuestion.fetchAll(db, sql: sql, arguments: StatementArguments(arguments))
         }) ?? []
+    }
+
+    func fetchBankQuestions(subject: Subject?, searchText: String, verifyStatus: VerifyStatus?) -> [BankQuestion] {
+        fetchBankQuestions(subject: subject, searchText: searchText).filter {
+            verifyStatus == nil || $0.verifyStatus == verifyStatus?.rawValue
+        }
+    }
+
+    func fetchKnowledgeBase(subject: Subject?, searchText: String, verifyStatus: VerifyStatus?) -> [KnowledgeBaseEntry] {
+        fetchKnowledgeBase(subject: subject, searchText: searchText).filter {
+            verifyStatus == nil || $0.verifyStatus == verifyStatus?.rawValue
+        }
     }
 
     func fetchKnowledgeBase(subject: Subject?, searchText: String) -> [KnowledgeBaseEntry] {
@@ -910,6 +1025,10 @@ extension AppDatabase {
                 question.masteryRaw = "notMastered"
             }
 
+            // 阶段2：组卷练习独立做对 → 待核验转已确认
+            if result == .independent && question.verifyStatus == VerifyStatus.pending.rawValue {
+                question.verifyStatus = VerifyStatus.confirmed.rawValue
+            }
             question.intervalDays = interval
             question.reviewCount += 1
             question.nextReviewDate = Calendar.current.date(byAdding: .day, value: interval, to: Date()) ?? Date()

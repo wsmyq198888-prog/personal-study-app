@@ -308,6 +308,13 @@ struct SaveMistakeSheet: View {
             mistake.intervalDays = 1
             mistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
             mistake.masteryRaw = "未掌握"
+            // 阶段2：AI 解析存错题默认待核验，考点本地匹配
+            mistake.verifyStatus = VerifyStatus.pending.rawValue
+            let askMatch = KnowledgeTree.localMatch(
+                database: database, subject: selectedSubject, text: trimmedQuestion)
+            mistake.primaryNodeId = askMatch.primary
+            mistake.secondaryNodeIds = askMatch.secondary
+            mistake.classifyState = askMatch.primary.isEmpty ? "待归类" : "已归类"
 
             if let image = image {
                 mistake.imagePath = try ImageStore.save(image: image)

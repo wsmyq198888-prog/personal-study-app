@@ -234,6 +234,10 @@ extension AppDatabase {
                 try checkIn.insert(db)
             }
 
+            // 阶段2：复习独立做对 → AI 解析转已确认（已纠错不降级）
+            if result == .independent && mistake.verifyStatus == VerifyStatus.pending.rawValue {
+                mistake.verifyStatus = VerifyStatus.confirmed.rawValue
+            }
             mistake.reviewCount += 1
             mistake.totalTimeSeconds += max(0, timeSeconds)
             mistake.lastReviewDate = now

@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 12
+    static let schemaVersion = 13
 
     init() {
         do {
@@ -587,7 +587,70 @@ final class AppDatabase: ObservableObject {
                 """)
         }
 
+        migrator.registerMigration("v13") { db in
+            // 阶段2·内容可信：五级知识点树 + 纠偏记录 + 主次考点/题型/难度/核验状态字段。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份 study.sqlite（含 WAL）。
+            // 旧数据兼容：错题默认已确认（不追溯改状态），题库/知识库 AI 内容默认待核验。
+            try db.create(table: "knowledge_nodes") { t in
+                t.column("id", .text).primaryKey()
+                t.column("parentId", .text).notNull().defaults(to: "")
+                t.column("subjectRaw", .text).notNull().defaults(to: "")
+                t.column("level", .integer).notNull().defaults(to: 1)
+                t.column("name", .text).notNull().defaults(to: "")
+                t.column("keywords", .text).notNull().defaults(to: "")
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+                t.column("isPreset", .integer).notNull().defaults(to: 1)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_subject ON knowledge_nodes(subjectRaw, level, sortOrder)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_knowledge_nodes_parent ON knowledge_nodes(parentId, sortOrder)")
+            try db.create(table: "correction_records") { t in
+                t.column("id", .text).primaryKey()
+                t.column("entityKind", .text).notNull().defaults(to: "")
+                t.column("entityId", .text).notNull().defaults(to: "")
+                t.column("field", .text).notNull().defaults(to: "")
+                t.column("oldValue", .text).notNull().defaults(to: "")
+                t.column("newValue", .text).notNull().defaults(to: "")
+                t.column("questionSummary", .text).notNull().defaults(to: "")
+                t.column("subjectRaw", .text).notNull().defaults(to: "")
+                t.column("createdAt", .datetime)
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_correction_records_subject ON correction_records(subjectRaw, createdAt DESC)")
+            try db.alter(table: "mistakes") { t in
+                t.add(column: "questionType", .text).notNull().defaults(to: "")
+                t.add(column: "difficulty", .integer).notNull().defaults(to: 0)
+                t.add(column: "primaryNodeId", .text).notNull().defaults(to: "")
+                t.add(column: "secondaryNodeIdsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "verifyStatus", .text).notNull().defaults(to: "已确认")
+                t.add(column: "pitfallsText", .text).notNull().defaults(to: "")
+                t.add(column: "classifyState", .text).notNull().defaults(to: "")
+            }
+            try db.alter(table: "question_bank") { t in
+                t.add(column: "questionType", .text).notNull().defaults(to: "")
+                t.add(column: "primaryNodeId", .text).notNull().defaults(to: "")
+                t.add(column: "secondaryNodeIdsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "verifyStatus", .text).notNull().defaults(to: "待核验")
+                t.add(column: "pitfallsText", .text).notNull().defaults(to: "")
+                t.add(column: "classifyState", .text).notNull().defaults(to: "")
+            }
+            try db.alter(table: "knowledge_base") { t in
+                t.add(column: "mappedNodeId", .text).notNull().defaults(to: "")
+                t.add(column: "verifyStatus", .text).notNull().defaults(to: "待核验")
+            }
+            try db.alter(table: "materials") { t in
+                t.add(column: "mappedNodeIdsJSON", .text).notNull().defaults(to: "[]")
+            }
+            try db.alter(table: "agent_page_index") { t in
+                t.add(column: "mappedNodeIdsJSON", .text).notNull().defaults(to: "[]")
+            }
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_mistakes_verify ON mistakes(verifyStatus, primaryNodeId)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_bank_verify ON question_bank(verifyStatus, primaryNodeId)")
+        }
+
         try migrator.migrate(pool)
+        // 阶段2：课标主树种子幂等写入（每次启动刷新预置节点，ID 稳定，不动用户数据）
+        KnowledgeTree.ensureSeeded(writer: pool)
         dbWriter = pool
         try "\(Self.schemaVersion)".write(to: markerURL, atomically: true, encoding: .utf8)
     }

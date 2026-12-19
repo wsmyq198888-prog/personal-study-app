@@ -835,6 +835,16 @@ struct MistakesView: View {
     @State private var searchText = ""
     @State private var reasonFilter: ErrorReason? = nil
     @State private var masteryFilter: MasteryStatus? = nil
+    // 阶段2·多维筛选：知识点/题型/难度/来源/日期/核验状态
+    @State private var knowledgeFilter: String? = nil
+    @State private var knowledgeOptions: [String] = []
+    @State private var typeFilter: String? = nil
+    @State private var difficultyFilter: Int? = nil
+    @State private var sourceFilter: String? = nil
+    @State private var dateFilter: String? = nil
+    @State private var verifyFilter: VerifyStatus? = nil
+    @State private var showUnmatchedOnly = false
+    @State private var showReclassify = false
     @State private var showEditor = false
     @State private var showExamSplit = false
     @State private var showExport = false
@@ -850,6 +860,12 @@ struct MistakesView: View {
                         filterChips
                         reasonChips
                         masteryChips
+                        trustChips
+                        typeDifficultyChips
+                        sourceDateChips
+                        if !knowledgeOptions.isEmpty {
+                            knowledgeChips
+                        }
 
                         if mistakes.isEmpty {
                             EmptyStateView(
@@ -939,6 +955,10 @@ struct MistakesView: View {
                     reload()
                 }
             }
+            .sheet(isPresented: $showReclassify) {
+                ReclassifyPreviewView()
+                    .environmentObject(database)
+            }
             .onAppear {
                 reload()
             }
@@ -957,12 +977,22 @@ struct MistakesView: View {
             .onChange(of: masteryFilter) { _, _ in
                 reload()
             }
+            .onChange(of: knowledgeFilter) { _, _ in reload() }
+            .onChange(of: typeFilter) { _, _ in reload() }
+            .onChange(of: difficultyFilter) { _, _ in reload() }
+            .onChange(of: sourceFilter) { _, _ in reload() }
+            .onChange(of: dateFilter) { _, _ in reload() }
+            .onChange(of: verifyFilter) { _, _ in reload() }
+            .onChange(of: showUnmatchedOnly) { _, _ in reload() }
             .sensoryFeedback(.selection, trigger: filter)
         }
     }
 
     private var isFiltering: Bool {
         filter != .all || reasonFilter != nil || masteryFilter != nil
+            || knowledgeFilter != nil || typeFilter != nil || difficultyFilter != nil
+            || sourceFilter != nil || dateFilter != nil || verifyFilter != nil
+            || showUnmatchedOnly
             || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -1057,6 +1087,79 @@ struct MistakesView: View {
         }
     }
 
+    private var trustChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(title: "全部核验", icon: "seal", color: AppTheme.accent(colorScheme),
+                           isSelected: verifyFilter == nil && !showUnmatchedOnly,
+                           action: { verifyFilter = nil; showUnmatchedOnly = false })
+                ForEach(VerifyStatus.allCases, id: \.rawValue) { status in
+                    FilterChip(title: status.rawValue, icon: "checkmark.seal", color: .orange,
+                               isSelected: verifyFilter == status,
+                               action: { verifyFilter = verifyFilter == status ? nil : status })
+                }
+                FilterChip(title: "待归类", icon: "tray", color: .purple,
+                           isSelected: showUnmatchedOnly,
+                           action: { showUnmatchedOnly.toggle() })
+                FilterChip(title: "预览重分类", icon: "wand.and.stars", color: .purple,
+                           isSelected: false,
+                           action: { showReclassify = true })
+            }
+        }
+    }
+
+    private var typeDifficultyChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(title: "全部题型", icon: "list.bullet", color: AppTheme.accent(colorScheme),
+                           isSelected: typeFilter == nil,
+                           action: { typeFilter = nil })
+                ForEach(QuestionTypeOptions.all, id: \.self) { type in
+                    FilterChip(title: type, icon: "doc.text", color: AppTheme.accent(colorScheme),
+                               isSelected: typeFilter == type,
+                               action: { typeFilter = typeFilter == type ? nil : type })
+                }
+                ForEach(1...5, id: \.self) { value in
+                    FilterChip(title: "难度\(value)", icon: "star", color: .orange,
+                               isSelected: difficultyFilter == value,
+                               action: { difficultyFilter = difficultyFilter == value ? nil : value })
+                }
+            }
+        }
+    }
+
+    private var sourceDateChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(["全部来源", "资料/试卷", "手动录入"], id: \.self) { source in
+                    FilterChip(title: source, icon: "tray.full", color: AppTheme.accent(colorScheme),
+                               isSelected: source == "全部来源" ? sourceFilter == nil : sourceFilter == source,
+                               action: { sourceFilter = source == "全部来源" ? nil : source })
+                }
+                ForEach(["全部日期", "今天", "近7天", "近30天"], id: \.self) { range in
+                    FilterChip(title: range, icon: "calendar", color: AppTheme.accent(colorScheme),
+                               isSelected: range == "全部日期" ? dateFilter == nil : dateFilter == range,
+                               action: { dateFilter = range == "全部日期" ? nil : range })
+                }
+            }
+        }
+    }
+
+    private var knowledgeChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(title: "全部知识点", icon: "target", color: AppTheme.accent(colorScheme),
+                           isSelected: knowledgeFilter == nil,
+                           action: { knowledgeFilter = nil })
+                ForEach(knowledgeOptions, id: \.self) { point in
+                    FilterChip(title: point, icon: "target", color: .green,
+                               isSelected: knowledgeFilter == point,
+                               action: { knowledgeFilter = knowledgeFilter == point ? nil : point })
+                }
+            }
+        }
+    }
+
     private func heroMistakeCard(_ mistake: Mistake) -> some View {
         GlassCard(
             radius: 24,
@@ -1078,6 +1181,7 @@ struct MistakesView: View {
 
                     Spacer(minLength: 8)
 
+                    VerifyBadge(status: mistake.verifyStatusEnum)
                     MasteryBadge(status: mistake.mastery, subject: mistake.subject)
                 }
 
@@ -1129,6 +1233,7 @@ struct MistakesView: View {
                     HStack(spacing: 6) {
                         SubjectBadge(subject: mistake.subject)
                         MasteryBadge(status: mistake.mastery, subject: mistake.subject)
+                        VerifyBadge(status: mistake.verifyStatusEnum)
                         Spacer(minLength: 0)
                         Text(dueLabel(mistake))
                             .font(.caption2)
@@ -1207,12 +1312,50 @@ struct MistakesView: View {
     }
 
     private func reload() {
-        mistakes = database.fetchMistakes(
+        let base = database.fetchMistakes(
             filter: filter,
             searchText: searchText,
             errorReason: reasonFilter,
             mastery: masteryFilter
         )
+        // 知识点选项来自当前科目/搜索范围（科目 → 知识点 → 错因 层级筛选）
+        var seen = Set<String>()
+        var options: [String] = []
+        for mistake in base {
+            for point in mistake.knowledgePoints where !seen.contains(point) {
+                seen.insert(point)
+                options.append(point)
+            }
+        }
+        knowledgeOptions = Array(options.prefix(30))
+
+        let calendar = Calendar.current
+        let now = Date()
+        mistakes = base.filter { mistake in
+            if let knowledgeFilter, !mistake.knowledgePoints.contains(knowledgeFilter) { return false }
+            if let typeFilter, mistake.questionType != typeFilter { return false }
+            if let difficultyFilter, mistake.difficulty != difficultyFilter { return false }
+            if let verifyFilter, mistake.verifyStatus != verifyFilter.rawValue { return false }
+            if showUnmatchedOnly, !mistake.primaryNodeId.isEmpty { return false }
+            if let sourceFilter {
+                let fromMaterial = mistake.sourceMaterialId != nil || mistake.tags.contains("试卷切题")
+                if sourceFilter == "资料/试卷" && !fromMaterial { return false }
+                if sourceFilter == "手动录入" && fromMaterial { return false }
+            }
+            if let dateFilter {
+                let days: Int
+                switch dateFilter {
+                case "今天": days = 0
+                case "近7天": days = 7
+                default: days = 30
+                }
+                let start = days == 0
+                    ? calendar.startOfDay(for: now)
+                    : (calendar.date(byAdding: .day, value: -days, to: now) ?? now)
+                if mistake.createdAt < start { return false }
+            }
+            return true
+        }
     }
 }
 

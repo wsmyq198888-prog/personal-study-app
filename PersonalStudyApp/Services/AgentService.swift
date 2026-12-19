@@ -216,8 +216,9 @@ private struct PageDraft: Decodable {
     var knowledgePoints: [String]
     var summary: String?
     var examples: String?
+    var mappedNodeIds: [String]
 
-    private enum CodingKeys: String, CodingKey { case pageIndex, knowledgePoints, summary, examples }
+    private enum CodingKeys: String, CodingKey { case pageIndex, knowledgePoints, summary, examples, mappedNodeIds }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -227,6 +228,7 @@ private struct PageDraft: Decodable {
             pageIndex = nil
         }
         knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values ?? []
+        mappedNodeIds = (try? c.decode(FlexStringArray.self, forKey: .mappedNodeIds))?.values ?? []
         summary = try? c.decode(String.self, forKey: .summary)
         if let s = try? c.decode(String.self, forKey: .examples) {
             examples = s
@@ -246,9 +248,10 @@ private struct MaterialOrganizeDraft: Decodable {
     var summary: String?
     var cards: [CardDraft]
     var pages: [PageDraft]
+    var mappedNodeIds: [String]
 
     private enum CodingKeys: String, CodingKey {
-        case chapter, grade, tags, knowledgePoints, summary, cards, pages
+        case chapter, grade, tags, knowledgePoints, summary, cards, pages, mappedNodeIds
     }
 
     init(from decoder: Decoder) throws {
@@ -260,6 +263,7 @@ private struct MaterialOrganizeDraft: Decodable {
         summary = try? c.decode(String.self, forKey: .summary)
         cards = (try? c.decode([CardDraft].self, forKey: .cards)) ?? []
         pages = (try? c.decode([PageDraft].self, forKey: .pages)) ?? []
+        mappedNodeIds = (try? c.decode(FlexStringArray.self, forKey: .mappedNodeIds))?.values ?? []
     }
 }
 
@@ -306,10 +310,21 @@ private struct MistakeAnalysisDraft: Decodable {
     var reflection: String?
     var unclear: Bool
     var sourceRefs: [SourceRefDraft]
+    // 阶段2·内容可信：科目/题型/难度/主次考点ID/易错点/错因待问
+    var subject: String?
+    var questionType: String?
+    var difficulty: Int?
+    var primaryNodeId: String?
+    var secondaryNodeIds: [String]
+    var pitfalls: String?
+    var needAskErrorReason: Bool
+    var askQuestion: String?
 
     private enum CodingKeys: String, CodingKey {
         case questionText, myProcess, errorReason, knowledgePoints, correctAnswer
         case explanation, methods, reflection, unclear, sourceRefs
+        case subject, questionType, difficulty, primaryNodeId, secondaryNodeIds
+        case pitfalls, needAskErrorReason, askQuestion
     }
 
     init(from decoder: Decoder) throws {
@@ -323,6 +338,20 @@ private struct MistakeAnalysisDraft: Decodable {
         methods = (try? c.decode([MethodDraft].self, forKey: .methods)) ?? []
         reflection = try? c.decode(String.self, forKey: .reflection)
         sourceRefs = (try? c.decode([SourceRefDraft].self, forKey: .sourceRefs)) ?? []
+        subject = try? c.decode(String.self, forKey: .subject)
+        questionType = try? c.decode(String.self, forKey: .questionType)
+        difficulty = (try? c.decode(FlexInt.self, forKey: .difficulty))?.value
+        primaryNodeId = try? c.decode(String.self, forKey: .primaryNodeId)
+        secondaryNodeIds = (try? c.decode(FlexStringArray.self, forKey: .secondaryNodeIds))?.values ?? []
+        pitfalls = try? c.decode(String.self, forKey: .pitfalls)
+        askQuestion = try? c.decode(String.self, forKey: .askQuestion)
+        if let b = try? c.decode(Bool.self, forKey: .needAskErrorReason) {
+            needAskErrorReason = b
+        } else if let str = try? c.decode(String.self, forKey: .needAskErrorReason) {
+            needAskErrorReason = (str.lowercased() == "true")
+        } else {
+            needAskErrorReason = false
+        }
 
         if let b = try? c.decode(Bool.self, forKey: .unclear) {
             unclear = b
@@ -574,16 +603,27 @@ final class AgentCenter: ObservableObject {
 
         updateJob(jobId, statusText: "AI 正在整理 \(pageBodies.count) 页内容…")
 
+        // 阶段2：本地召回候选考点，教辅章节只能映射到候选 ID
+        let materialCandidates = KnowledgeTree.candidates(
+            database: database, subject: material.subject,
+            text: material.title + " " + material.chapter + " " + String(combined.prefix(1500)))
+        let materialCandidateText = KnowledgeTree.candidatePromptText(
+            database: database, candidates: materialCandidates)
+
         let systemPrompt = """
         你是一位细致的学习资料整理助手。请只输出一个 JSON 对象，不要输出任何解释，不要使用 markdown 代码块。
+        \(FourStagePrompt.recognition)
+        \(FourStagePrompt.classification(candidatesText: materialCandidateText, correctionsText: KnowledgeTree.correctionsPrompt(database: database, subject: material.subject)))
         JSON 结构：
-        {"chapter":"","grade":"","tags":[],"knowledgePoints":[],"summary":"","cards":[{"title":"","front":"","back":""}],"pages":[{"pageIndex":0,"knowledgePoints":[],"summary":"","examples":""}]}
+        {"chapter":"","grade":"","tags":[],"knowledgePoints":[],"summary":"","mappedNodeIds":[],"cards":[{"title":"","front":"","back":""}],"pages":[{"pageIndex":0,"knowledgePoints":[],"summary":"","examples":"","mappedNodeIds":[]}]}
         要求：
-        1. chapter 填章节名，判断不出就留空；grade 填年级，判断不出就留空。
+        1. chapter 填教辅自己的章节名，判断不出就留空；grade 填年级，判断不出就留空。
         2. tags 给 3-6 个主题标签；knowledgePoints 给学科知识点。
         3. summary 是 200 字以内的摘要，说清这份资料讲了什么。
         4. cards 最多 3 张复习卡片，front 是问题，back 是答案。
         5. pages 按输入里的【第N页】逐页给出该页知识点、10-40 字小结和典型例题；pageIndex 从 0 开始，第 1 页对应 0。
+        6. mappedNodeIds 是这份教辅章节映射到课标主树的节点 ID，只能从候选 ID 里选（最多 5 个），无合适填 []；每页 mappedNodeIds 同理（最多 3 个）。
+        \(FourStagePrompt.validation)
         """
 
         let userPrompt = """
@@ -685,6 +725,23 @@ final class AgentCenter: ObservableObject {
            !summary.isEmpty {
             updated.agentSummary = summary
         }
+        // 阶段2：映射 ID 业务校验（必须在候选内且真实存在），本地匹配兜底
+        let candidateIdSet = Set(materialCandidates.map { $0.id })
+        var mappedIds = draft.mappedNodeIds.filter {
+            candidateIdSet.contains($0) && KnowledgeTree.nodeExists(database: database, id: $0)
+        }
+        if mappedIds.isEmpty {
+            let local = KnowledgeTree.localMapNode(
+                database: database, subject: material.subject,
+                text: material.title + " " + (draft.chapter ?? "") + " " + (draft.summary ?? ""),
+                knowledgePoints: draft.knowledgePoints)
+            if !local.isEmpty { mappedIds = [local] }
+        }
+        var mergedMapped = updated.mappedNodeIds
+        for id in mappedIds.prefix(5) where !mergedMapped.contains(id) {
+            mergedMapped.append(id)
+        }
+        updated.mappedNodeIds = mergedMapped
         updated.agentOrganizedAt = Date()
         try database.updateMaterial(updated)
 
@@ -697,7 +754,7 @@ final class AgentCenter: ObservableObject {
         var indexRecords: [AgentPageIndex] = []
         for pageDraft in draft.pages {
             guard let index = pageDraft.pageIndex, let realPage = pageByIndex[index] else { continue }
-            let record = AgentPageIndex(
+            var record = AgentPageIndex(
                 id: "\(materialId)-\(realPage.id)",
                 materialId: materialId,
                 pageId: realPage.id,
@@ -707,6 +764,10 @@ final class AgentCenter: ObservableObject {
                 examplesText: pageDraft.examples ?? "",
                 updatedAt: Date()
             )
+            let pageMapped = pageDraft.mappedNodeIds.filter {
+                candidateIdSet.contains($0) && KnowledgeTree.nodeExists(database: database, id: $0)
+            }
+            record.mappedNodeIdsJSON = KnowledgeTree.encodeIds(Array(pageMapped.prefix(3)))
             indexRecords.append(record)
         }
 
@@ -815,18 +876,32 @@ final class AgentCenter: ObservableObject {
             chunkSection = lines.joined(separator: "\n\n")
         }
 
+        // 阶段2：分类前本地召回候选考点 top20，AI 只能从候选 ID 选主/次考点
+        let mistakeCandidates = KnowledgeTree.candidates(
+            database: database, subject: mistake.subject,
+            text: questionText + " " + mistake.chapter,
+            knowledgePoints: mistake.knowledgePoints)
+        let mistakeCandidateText = KnowledgeTree.candidatePromptText(
+            database: database, candidates: mistakeCandidates)
+
         let systemPrompt = """
         你是一位耐心的中学老师，正在帮学生复盘一道错题。请只输出一个 JSON 对象，不要输出任何解释，不要使用 markdown 代码块。
+        \(FourStagePrompt.recognition)
+        \(FourStagePrompt.classification(candidatesText: mistakeCandidateText, correctionsText: KnowledgeTree.correctionsPrompt(database: database, subject: mistake.subject)))
+        \(FourStagePrompt.explanation)
+        \(FourStagePrompt.validation)
+        \(FourStagePrompt.errorReasonRule)
         JSON 结构：
-        {"questionText":"","myProcess":"","errorReason":"六类之一","knowledgePoints":[],"correctAnswer":"","explanation":"","methods":[{"name":"常规解法","steps":""},{"name":"巧解/另一种角度","steps":""}],"reflection":"","unclear":false,"sourceRefs":[{"chunkId":"S1","knowledgePoint":""}]}
+        {"questionText":"","myProcess":"","subject":"六科之一","questionType":"题型枚举之一","difficulty":3,"primaryNodeId":"候选ID或unmatched","secondaryNodeIds":[],"errorReason":"六类之一","needAskErrorReason":false,"askQuestion":"","knowledgePoints":[],"correctAnswer":"","explanation":"","pitfalls":"易错点提示","methods":[{"name":"常规解法","steps":""},{"name":"巧解/另一种角度","steps":""}],"reflection":"","unclear":false,"sourceRefs":[{"chunkId":"S1","knowledgePoint":""}]}
         要求：
-        1. 先读图片里的题干、选项、学生的笔迹和解题过程，提取到 questionText 和 myProcess。看不清的地方直接标不清楚，并把 unclear 设为 true，绝对不要编造题目内容。
-        2. errorReason 只能是这六个之一：概念不清、知识遗忘、计算失误、审题不仔细、方法缺失、其他。
-        3. knowledgePoints 给 1-4 个知识点。
-        4. explanation 讲清正确思路，必须包含验算步骤；公式用 LaTeX（$...$ 或 $$...$$）。
-        5. methods 至少给两种解法，steps 换行分步写清楚。
-        6. reflection 写一句针对这次的具体提醒，不要空泛。
-        7. 如果提供了资料片段，讲解时结合对应页内容，并在相关句子末尾用 [S1] 这样的标记注明出处；sourceRefs 里只填真正用到的 chunkId 和对应知识点。资料片段和本题无关就不要硬扯，也不要编造出处。
+        1. 先读图片里的题干、选项、学生的笔迹和解题过程，提取到 questionText 和 myProcess。看不清的地方直接标 unknown 并把 unclear 设为 true，绝对不要编造题目内容；印刷题干、学生笔迹、教师批注分开标注。
+        2. subject 只能是语文/数学/英语/物理/化学/生物之一；questionType 只能是：\(QuestionTypeOptions.all.joined(separator: "、"))；difficulty 填 1-5 整数（1最易5最难）。
+        3. errorReason 只能是这六个之一：概念不清、知识遗忘、计算失误、审题不仔细、方法缺失、其他。无作答过程不武断，先提问（见错因规则）。
+        4. knowledgePoints 给 1-4 个知识点，并与主考点路径保持一致。
+        5. explanation 是标准解析，讲清正确思路并包含验算步骤；pitfalls 单独写易错点提示；公式用 LaTeX（$...$ 或 $$...$$）。
+        6. methods 至少给两种解法，steps 换行分步写清楚。
+        7. reflection 写一句针对这次的具体提醒，不要空泛。
+        8. 如果提供了资料片段，讲解时结合对应页内容，并在相关句子末尾用 [S1] 这样的标记注明出处；sourceRefs 里只填真正用到的 chunkId 和对应知识点。资料片段和本题无关就不要硬扯，也不要编造出处。
         """
 
         var userPrompt = """
@@ -934,12 +1009,55 @@ final class AgentCenter: ObservableObject {
             updated.correctAnswer = c
         }
 
+        // 阶段2：无过程不武断错因——needAsk 且无口述/无提取过程时不覆盖错因，先提问
+        let hasProcessEvidence = !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !updated.myProcessText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if let raw = draft.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines),
            let reason = ErrorReason(rawValue: raw) {
-            let hasNote = !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if updated.errorReason == .other || hasNote {
+            if draft.needAskErrorReason && !hasProcessEvidence {
+                // 保留原错因，等用户回答后再定
+            } else if updated.errorReason == .other || hasProcessEvidence {
                 updated.errorReasonRaw = reason.rawValue
             }
+        }
+        if draft.needAskErrorReason && !hasProcessEvidence,
+           let ask = draft.askQuestion?.trimmingCharacters(in: .whitespacesAndNewlines), !ask.isEmpty,
+           updated.reflection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.reflection = "先问你一句：\(ask)"
+        }
+
+        // 阶段2：科目/题型/难度/主次考点（候选 ID 校验，unmatched 进待归类）
+        if let rawSubject = draft.subject?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedSubject = Subject(rawValue: rawSubject),
+           parsedSubject != updated.subject,
+           updated.knowledgePoints.isEmpty && updated.chapter.isEmpty {
+            // 用户没填章节/知识点时才采纳 AI 科目判断，不覆盖用户明确选择
+            updated.subjectRaw = parsedSubject.rawValue
+        }
+        let parsedType = QuestionTypeOptions.normalized(draft.questionType)
+        if !parsedType.isEmpty && updated.questionType.isEmpty {
+            updated.questionType = parsedType
+        }
+        if let difficulty = draft.difficulty, updated.difficulty == 0 {
+            updated.difficulty = min(5, max(1, difficulty))
+        }
+        if !isUnclear {
+            let validated = KnowledgeTree.validated(
+                database: database, primary: draft.primaryNodeId,
+                secondary: draft.secondaryNodeIds, candidates: mistakeCandidates)
+            if !validated.primary.isEmpty {
+                if updated.primaryNodeId.isEmpty {
+                    updated.primaryNodeId = validated.primary
+                    updated.secondaryNodeIds = validated.secondary
+                }
+                updated.classifyState = "已归类"
+            } else if updated.primaryNodeId.isEmpty {
+                updated.classifyState = "待归类"
+            }
+        }
+        if !isUnclear, let pitfalls = draft.pitfalls?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pitfalls.isEmpty, updated.pitfallsText.isEmpty {
+            updated.pitfallsText = pitfalls
         }
 
         if !draft.knowledgePoints.isEmpty {
@@ -1007,6 +1125,10 @@ final class AgentCenter: ObservableObject {
             }
         }
 
+        // 阶段2：AI 解析默认待核验（用户已纠错的不降级）；看不清不改状态
+        if !isUnclear && updated.verifyStatus != VerifyStatus.corrected.rawValue {
+            updated.verifyStatus = VerifyStatus.pending.rawValue
+        }
         updated.agentAnalyzedAt = Date()
         if updated.reviewCount == 0 {
             updated.intervalDays = 1
@@ -1032,6 +1154,12 @@ final class AgentCenter: ObservableObject {
             }
             if !draft.knowledgePoints.isEmpty {
                 parts.append("知识点：\(draft.knowledgePoints.prefix(3).joined(separator: "、"))")
+            }
+            if updated.classifyState == "待归类" {
+                parts.append("考点没对上课标树，已放进待归类，你可在详情里校正")
+            }
+            if updated.verifyStatus == VerifyStatus.pending.rawValue {
+                parts.append("解析标了待核验，确认无误后在详情点确认")
             }
             if !chunks.isEmpty && !draft.sourceRefs.isEmpty {
                 parts.append("讲解里标了 [S1] 这类来源，对着资料看更直观")
@@ -1113,6 +1241,15 @@ final class AgentCenter: ObservableObject {
         }
         sentences.append(profile.reviewCompletionText)
         sentences.append(profile.rhythmText)
+        // 阶段2：简报区分待核验/待归类，不混进掌握度判断
+        let pending = KnowledgeTree.pendingCounts(database: database)
+        let pendingTotal = pending.mistakes + pending.bank + pending.knowledge
+        if pendingTotal > 0 {
+            sentences.append("另有 \(pendingTotal) 条 AI 内容待你核验（错题 \(pending.mistakes)、题库 \(pending.bank)、知识库 \(pending.knowledge)），没确认前不算进掌握度")
+        }
+        if pending.unmatched > 0 {
+            sentences.append("\(pending.unmatched) 道题还没归类到考点，可在错题页一键预览重分类")
+        }
         profile.summaryText = "我扫了眼你最近的记录：" + sentences.joined(separator: "；") + "。别攒着，一天消化一点就够。"
         profile.updatedAt = Date()
 

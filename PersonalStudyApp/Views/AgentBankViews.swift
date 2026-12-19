@@ -25,6 +25,8 @@ struct AgentBankView: View {
     @State private var stats: (questions: Int, knowledge: Int, due: Int) = (0, 0, 0)
     @State private var showPractice = false
     @State private var unbuiltCount = 0
+    @State private var verifyFilter: VerifyStatus? = nil
+    @State private var pendingCounts: (mistakes: Int, bank: Int, knowledge: Int, unmatched: Int) = (0, 0, 0, 0)
 
     enum Segment: String, CaseIterable {
         case questions = "题库"
@@ -40,6 +42,7 @@ struct AgentBankView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         header
                         subjectChips
+                        verifyChips
                         searchField
 
                         if !bankCenter.jobs.isEmpty {
@@ -90,6 +93,9 @@ struct AgentBankView: View {
             .onChange(of: segment) { _, _ in
                 reload()
             }
+            .onChange(of: verifyFilter) { _, _ in
+                reload()
+            }
             .onChange(of: bankCenter.dataRevision) { _, _ in
                 reload()
             }
@@ -122,6 +128,13 @@ struct AgentBankView: View {
                     statBadge("题库", stats.questions)
                     statBadge("知识库", stats.knowledge)
                     statBadge("到期", stats.due)
+                    statBadge("待核验", pendingCounts.bank + pendingCounts.knowledge)
+                    statBadge("待归类", pendingCounts.unmatched)
+                }
+                if pendingCounts.bank + pendingCounts.knowledge > 0 {
+                    Text("AI 入库内容默认待核验，确认前不算进掌握度；点下面「待核验」逐条确认或校正。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
 
                 HStack(spacing: 10) {
@@ -220,6 +233,22 @@ struct AgentBankView: View {
                 }
         }
         .buttonStyle(.plain)
+    }
+
+    private var verifyChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                subjectChip("全部核验", selected: verifyFilter == nil) {
+                    verifyFilter = nil
+                }
+                ForEach(VerifyStatus.allCases, id: \.rawValue) { status in
+                    subjectChip(status.rawValue, selected: verifyFilter == status) {
+                        verifyFilter = verifyFilter == status ? nil : status
+                    }
+                }
+            }
+            .padding(.horizontal, 1)
+        }
     }
 
     private var searchField: some View {
@@ -369,6 +398,13 @@ struct AgentBankView: View {
                             in: Capsule()
                         )
 
+                    VerifyBadge(status: question.verifyStatusEnum)
+                    if !question.questionType.isEmpty {
+                        Text(question.questionType)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Spacer()
 
                     difficultyStars(question.difficulty)
@@ -410,6 +446,7 @@ struct AgentBankView: View {
 
                     Spacer()
 
+                    VerifyBadge(status: entry.verifyStatusEnum)
                     Text(entry.subject.rawValue)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -484,10 +521,11 @@ struct AgentBankView: View {
     }
 
     private func reload() {
-        questions = database.fetchBankQuestions(subject: selectedSubject, searchText: searchText)
-        knowledge = database.fetchKnowledgeBase(subject: selectedSubject, searchText: searchText)
+        questions = database.fetchBankQuestions(subject: selectedSubject, searchText: searchText, verifyStatus: verifyFilter)
+        knowledge = database.fetchKnowledgeBase(subject: selectedSubject, searchText: searchText, verifyStatus: verifyFilter)
         stats = bankCenter.bankStats(database: database)
         unbuiltCount = bankCenter.unbuiltMaterialCount(database: database)
+        pendingCounts = KnowledgeTree.pendingCounts(database: database)
     }
 }
 
@@ -502,6 +540,16 @@ struct BankQuestionDetailView: View {
     @State private var draftExplanation = ""
     @State private var draftMethods = ""
     @State private var message = ""
+    // 阶段2·一键校正全字段
+    @State private var draftSubject: Subject = .math
+    @State private var draftType = ""
+    @State private var draftDifficulty = 3
+    @State private var draftErrorReason = ""
+    @State private var draftKnowledgeText = ""
+    @State private var draftPrimaryNodeId = ""
+    @State private var draftSecondaryNodeIds: [String] = []
+    @State private var draftPitfalls = ""
+    @State private var showSecondaryPicker = false
 
     init(question: BankQuestion) {
         _question = State(initialValue: question)
@@ -514,6 +562,9 @@ struct BankQuestionDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerCard
+                    if editing {
+                        classificationCard
+                    }
                     questionCard
                     answerCard
                     explanationCard
@@ -554,6 +605,55 @@ struct BankQuestionDetailView: View {
         .onAppear {
             loadDrafts()
         }
+        .sheet(isPresented: $showSecondaryPicker) {
+            SecondaryNodePickerView(subject: draftSubject, secondaryNodeIds: $draftSecondaryNodeIds)
+                .environmentObject(database)
+        }
+    }
+
+    private var classificationCard: some View {
+        GlassCard(radius: 18, padding: 16, level: .regular) {
+            VStack(alignment: .leading, spacing: 12) {
+                sectionTitle("分类校正（保存后标已纠错并记纠偏）")
+                Picker("科目", selection: $draftSubject) {
+                    ForEach(Subject.allCases, id: \.self) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                Picker("题型", selection: $draftType) {
+                    Text("未定").tag("")
+                    ForEach(QuestionTypeOptions.all, id: \.self) { item in
+                        Text(item).tag(item)
+                    }
+                }
+                Stepper("难度 \(draftDifficulty) 星", value: $draftDifficulty, in: 1...5)
+                Picker("错因", selection: $draftErrorReason) {
+                    Text("未定").tag("")
+                    ForEach(ErrorReason.allCases, id: \.rawValue) { item in
+                        Text(item.rawValue).tag(item.rawValue)
+                    }
+                }
+                TextField("知识点（逗号分隔）", text: $draftKnowledgeText)
+                    .textFieldStyle(.roundedBorder)
+                PrimaryNodePicker(subject: draftSubject, primaryNodeId: $draftPrimaryNodeId)
+                Button {
+                    showSecondaryPicker = true
+                } label: {
+                    HStack {
+                        Text("次考点（最多3个）")
+                        Spacer()
+                        Text(draftSecondaryNodeIds.isEmpty ? "未选" : "已选 \(draftSecondaryNodeIds.count) 个")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("易错点提示").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $draftPitfalls)
+                        .frame(minHeight: 50)
+                        .scrollContentBackground(.hidden)
+                }
+            }
+        }
     }
 
     private var headerCard: some View {
@@ -580,6 +680,36 @@ struct BankQuestionDetailView: View {
                     }
                 }
 
+                HStack(spacing: 8) {
+                    VerifyBadge(status: question.verifyStatusEnum)
+                    if !question.questionType.isEmpty {
+                        Text(question.questionType).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if question.verifyStatusEnum == .pending {
+                        Button("确认无误") {
+                            ContentTrustActions.confirmBankQuestion(database: database, questionId: question.id)
+                            question.verifyStatus = VerifyStatus.confirmed.rawValue
+                            message = "已确认，计入掌握度统计。"
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button("一键校正") {
+                        loadDrafts()
+                        editing = true
+                    }
+                    .font(.caption)
+                    .buttonStyle(.bordered)
+                }
+                Text(KnowledgeTree.pathText(database: database, nodeId: question.primaryNodeId))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if !question.pitfallsText.isEmpty {
+                    Text("易错点：\(question.pitfallsText)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if !question.knowledgePoints.isEmpty {
                     Text(question.knowledgePoints.joined(separator: " · "))
                         .font(.caption)
@@ -730,21 +860,65 @@ struct BankQuestionDetailView: View {
         draftAnswer = question.correctAnswer
         draftExplanation = question.explanationText
         draftMethods = question.methodsText
+        draftSubject = question.subject
+        draftType = question.questionType
+        draftDifficulty = min(5, max(1, question.difficulty))
+        draftErrorReason = question.errorReasonRaw
+        draftKnowledgeText = question.knowledgePoints.joined(separator: "，")
+        draftPrimaryNodeId = question.primaryNodeId
+        draftSecondaryNodeIds = question.secondaryNodeIds
+        draftPitfalls = question.pitfallsText
     }
 
     private func save() {
+        let old = question
         question.questionText = draftQuestionText
         question.correctAnswer = draftAnswer
         question.explanationText = draftExplanation
         question.methodsText = draftMethods
+        question.subjectRaw = draftSubject.rawValue
+        question.questionType = draftType
+        question.difficulty = draftDifficulty
+        question.errorReasonRaw = draftErrorReason
+        question.knowledgePoints = draftKnowledgeText
+            .components(separatedBy: CharacterSet(charactersIn: ",，、;； "))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        question.primaryNodeId = draftPrimaryNodeId
+        question.secondaryNodeIds = draftSecondaryNodeIds.filter { $0 != draftPrimaryNodeId }
+        question.classifyState = draftPrimaryNodeId.isEmpty ? "待归类" : "已归类"
+        question.pitfallsText = draftPitfalls
         question.updatedAt = Date()
+
+        // 阶段2：校正记纠偏 + 标已纠错
+        let pairs: [(field: String, old: String, new: String)] = [
+            ("科目", old.subjectRaw, question.subjectRaw),
+            ("知识点", old.knowledgePoints.joined(separator: "、"), question.knowledgePoints.joined(separator: "、")),
+            ("错因", old.errorReasonRaw, question.errorReasonRaw),
+            ("题型", old.questionType, question.questionType),
+            ("难度", "\(old.difficulty)", "\(question.difficulty)"),
+            ("主考点", old.primaryNodeId, question.primaryNodeId),
+            ("题干", old.questionText, question.questionText),
+            ("答案", old.correctAnswer, question.correctAnswer),
+            ("解析", old.explanationText, question.explanationText)
+        ].filter { $0.old != $0.new }
+        if !pairs.isEmpty {
+            question.verifyStatus = VerifyStatus.corrected.rawValue
+        }
 
         _ = try? database.agentWrite { db in
             try question.update(db)
         }
+        for pair in pairs {
+            KnowledgeTree.recordCorrection(
+                database: database, entityKind: "bank", entityId: question.id,
+                field: pair.field, oldValue: pair.old, newValue: pair.new,
+                questionSummary: question.questionText, subjectRaw: question.subjectRaw)
+        }
+        database.bumpDataVersion()
 
         editing = false
-        message = "已保存校对内容。"
+        message = pairs.isEmpty ? "已保存校对内容。" : "已保存校正，标为已纠错并记入纠偏案例。"
     }
 }
 
@@ -752,8 +926,20 @@ struct KnowledgeBaseDetailView: View {
     @EnvironmentObject private var database: AppDatabase
     @Environment(\.colorScheme) private var colorScheme
 
-    let entry: KnowledgeBaseEntry
+    @State private var entry: KnowledgeBaseEntry
     @State private var related: [BankQuestion] = []
+    @State private var editing = false
+    @State private var draftTitle = ""
+    @State private var draftContent = ""
+    @State private var draftUnit = ""
+    @State private var draftSection = ""
+    @State private var draftKnowledgeText = ""
+    @State private var draftMappedNodeId = ""
+    @State private var message = ""
+
+    init(entry: KnowledgeBaseEntry) {
+        _entry = State(initialValue: entry)
+    }
 
     var body: some View {
         ZStack {
@@ -762,15 +948,36 @@ struct KnowledgeBaseDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     headerCard
+                    if editing {
+                        editCard
+                    }
                     contentCard
                     knowledgeCard
                     sourceCard
                     relatedCard
+                    if !message.isEmpty {
+                        Text(message).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 .padding(16)
             }
         }
         .navigationTitle("知识条目")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if editing {
+                    HStack {
+                        Button("取消") { editing = false }
+                        Button("保存") { saveKnowledge() }
+                    }
+                } else {
+                    Button("校正") {
+                        loadKnowledgeDrafts()
+                        editing = true
+                    }
+                }
+            }
+        }
         .task {
             related = database.relatedBankQuestions(
                 knowledgePoints: entry.knowledgePoints,
@@ -796,6 +1003,22 @@ struct KnowledgeBaseDetailView: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    VerifyBadge(status: entry.verifyStatusEnum)
+                    Spacer()
+                    if entry.verifyStatusEnum == .pending {
+                        Button("确认无误") {
+                            ContentTrustActions.confirmKnowledge(database: database, entryId: entry.id)
+                            entry.verifyStatus = VerifyStatus.confirmed.rawValue
+                            message = "已确认。"
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                Text("课标映射：" + KnowledgeTree.pathText(database: database, nodeId: entry.mappedNodeId))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -857,6 +1080,75 @@ struct KnowledgeBaseDetailView: View {
                 }
             }
         }
+    }
+
+    private var editCard: some View {
+        GlassCard(radius: 18, padding: 16, level: .regular) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("校正（保存后标已纠错并记纠偏）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("标题", text: $draftTitle)
+                    .textFieldStyle(.roundedBorder)
+                TextField("单元", text: $draftUnit)
+                    .textFieldStyle(.roundedBorder)
+                TextField("小结", text: $draftSection)
+                    .textFieldStyle(.roundedBorder)
+                TextField("知识点（逗号分隔）", text: $draftKnowledgeText)
+                    .textFieldStyle(.roundedBorder)
+                PrimaryNodePicker(subject: entry.subject, primaryNodeId: $draftMappedNodeId)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("内容").font(.caption).foregroundStyle(.secondary)
+                    TextEditor(text: $draftContent)
+                        .frame(minHeight: 120)
+                        .scrollContentBackground(.hidden)
+                }
+            }
+        }
+    }
+
+    private func loadKnowledgeDrafts() {
+        draftTitle = entry.title
+        draftContent = entry.content
+        draftUnit = entry.unit
+        draftSection = entry.section
+        draftKnowledgeText = entry.knowledgePoints.joined(separator: "，")
+        draftMappedNodeId = entry.mappedNodeId
+    }
+
+    private func saveKnowledge() {
+        let old = entry
+        entry.title = draftTitle
+        entry.content = draftContent
+        entry.unit = draftUnit
+        entry.section = draftSection
+        entry.knowledgePoints = draftKnowledgeText
+            .components(separatedBy: CharacterSet(charactersIn: ",，、;； "))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        entry.mappedNodeId = draftMappedNodeId
+        entry.updatedAt = Date()
+        let pairs: [(field: String, old: String, new: String)] = [
+            ("知识点", old.knowledgePoints.joined(separator: "、"), entry.knowledgePoints.joined(separator: "、")),
+            ("主考点", old.mappedNodeId, entry.mappedNodeId),
+            ("题干", old.title, entry.title),
+            ("解析", old.content, entry.content)
+        ].filter { $0.old != $0.new }
+        if !pairs.isEmpty {
+            entry.verifyStatus = VerifyStatus.corrected.rawValue
+        }
+        _ = try? database.agentWrite { db in
+            try entry.update(db)
+        }
+        for pair in pairs {
+            KnowledgeTree.recordCorrection(
+                database: database, entityKind: "knowledge", entityId: entry.id,
+                field: pair.field, oldValue: pair.old, newValue: pair.new,
+                questionSummary: entry.title, subjectRaw: entry.subjectRaw)
+        }
+        database.bumpDataVersion()
+        editing = false
+        message = pairs.isEmpty ? "已保存。" : "已保存校正，标为已纠错并记入纠偏案例。"
     }
 
     private var relatedCard: some View {
