@@ -1,4 +1,8 @@
 name: PersonalStudyApp
+packages:
+  SwiftMath:
+    url: https://github.com/mgriebling/SwiftMath
+    from: 1.8.0
 options:
   bundleIdPrefix: com.qixi
   deploymentTarget:
@@ -11,11 +15,13 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: PersonalStudyApp
+    dependencies:
+      - package: SwiftMath
     info:
       path: PersonalStudyApp/Info.plist
       properties:
         CFBundleDisplayName: 学习
-        CFBundleShortVersionString: "0.1.1"
+        CFBundleShortVersionString: "0.2.0"
         CFBundleVersion: "1"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
@@ -29,7 +35,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qixi.personalstudyapp
-        MARKETING_VERSION: "0.1.1"
+        MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
