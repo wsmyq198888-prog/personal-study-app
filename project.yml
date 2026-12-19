@@ -3,6 +3,9 @@ packages:
   SwiftMath:
     url: https://github.com/mgriebling/SwiftMath
     from: 1.8.0
+  GRDB:
+    url: https://github.com/groue/GRDB.swift
+    from: 6.29.0
 options:
   bundleIdPrefix: com.qixi
   deploymentTarget:
@@ -17,6 +20,7 @@ targets:
       - path: PersonalStudyApp
     dependencies:
       - package: SwiftMath
+      - package: GRDB
     info:
       path: PersonalStudyApp/Info.plist
       properties:
