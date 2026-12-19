@@ -1,161 +1,10 @@
 import Foundation
-import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
-
-struct PageDTO: Codable {
-    var id: UUID
-    var pageIndex: Int
-    var imageFileName: String
-    var ocrText: String
-    var correctedText: String
-    var latexText: String
-    var createdAt: Date
-}
-
-struct MaterialDTO: Codable {
-    var id: UUID
-    var title: String
-    var subjectRaw: String
-    var grade: String
-    var chapter: String
-    var createdAt: Date
-    var updatedAt: Date
-    var pages: [PageDTO]
-}
-
-struct MistakeDTO: Codable {
-    var id: UUID
-    var subjectRaw: String
-    var grade: String
-    var chapter: String
-    var questionText: String
-    var questionLatex: String
-    var myWrongAnswer: String
-    var correctAnswer: String
-    var errorReasonRaw: String
-    var knowledgePoints: [String]
-    var masteryRaw: String
-    var reflection: String
-    var imageFileName: String
-    var cleanImageFileName: String
-    var sourcePageID: UUID?
-    var consecutiveCorrect: Int
-    var wrongCount: Int
-    var reviewCount: Int
-    var intervalDays: Double
-    var easeFactor: Double
-    var nextReviewDate: Date
-    var lastReviewDate: Date?
-    var totalTimeSeconds: Int
-    var createdAt: Date
-    var updatedAt: Date
-}
-
-struct ReviewLogDTO: Codable {
-    var id: UUID
-    var mistakeID: UUID
-    var reviewedAt: Date
-    var wasCorrect: Bool
-    var timeSeconds: Int
-    var note: String
-}
-
-struct AICacheDTO: Codable {
-    var id: UUID
-    var cacheKey: String
-    var promptText: String
-    var responseText: String
-    var modelName: String
-    var createdAt: Date
-}
-
-struct AIUsageDTO: Codable {
-    var id: UUID
-    var usedAt: Date
-    var modelName: String
-    var purpose: String
-}
-
-struct CourseLinkDTO: Codable {
-    var id: UUID
-    var title: String
-    var urlString: String
-    var subjectRaw: String
-    var knowledgePoints: [String]
-    var watched: Bool
-    var createdAt: Date
-}
-
-struct ExamPlanDTO: Codable {
-    var id: UUID
-    var title: String
-    var examDate: Date
-    var subjectRaw: String
-    var createdAt: Date
-}
-
-struct CheckInDTO: Codable {
-    var id: UUID
-    var date: Date
-    var minutes: Int
-}
-
-struct BackupFile: Codable {
-    var version: Int = 1
-
-    enum CodingKeys: String, CodingKey {
-        case version, exportedAt, materials, mistakes, reviewLogs
-        case aiCache, aiUsage, courseLinks, examPlans, checkIns, images
-    }
-
-    init(version: Int = 1, exportedAt: Date, materials: [MaterialDTO],
-         mistakes: [MistakeDTO], reviewLogs: [ReviewLogDTO],
-         aiCache: [AICacheDTO], aiUsage: [AIUsageDTO],
-         courseLinks: [CourseLinkDTO], examPlans: [ExamPlanDTO],
-         checkIns: [CheckInDTO], images: [String: String]) {
-        self.version = version
-        self.exportedAt = exportedAt
-        self.materials = materials
-        self.mistakes = mistakes
-        self.reviewLogs = reviewLogs
-        self.aiCache = aiCache
-        self.aiUsage = aiUsage
-        self.courseLinks = courseLinks
-        self.examPlans = examPlans
-        self.checkIns = checkIns
-        self.images = images
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        exportedAt = try c.decode(Date.self, forKey: .exportedAt)
-        materials = try c.decode([MaterialDTO].self, forKey: .materials)
-        mistakes = try c.decode([MistakeDTO].self, forKey: .mistakes)
-        reviewLogs = try c.decode([ReviewLogDTO].self, forKey: .reviewLogs)
-        aiCache = try c.decode([AICacheDTO].self, forKey: .aiCache)
-        aiUsage = try c.decode([AIUsageDTO].self, forKey: .aiUsage)
-        courseLinks = try c.decode([CourseLinkDTO].self, forKey: .courseLinks)
-        examPlans = try c.decode([ExamPlanDTO].self, forKey: .examPlans)
-        checkIns = try c.decode([CheckInDTO].self, forKey: .checkIns)
-        images = try c.decode([String: String].self, forKey: .images)
-    }
-    var exportedAt: Date
-    var materials: [MaterialDTO]
-    var mistakes: [MistakeDTO]
-    var reviewLogs: [ReviewLogDTO]
-    var aiCache: [AICacheDTO]
-    var aiUsage: [AIUsageDTO]
-    var courseLinks: [CourseLinkDTO]
-    var examPlans: [ExamPlanDTO]
-    var checkIns: [CheckInDTO]
-    var images: [String: String]
-}
+import GRDB
 
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
-
     var data: Data
 
     init(data: Data) {
@@ -174,34 +23,70 @@ struct BackupDocument: FileDocument {
     }
 }
 
+struct BackupV2: Codable {
+    var format = "personal-study-backup"
+    var version = 2
+    var exportedAt: Date
+    var materials: [Material]
+    var materialPages: [MaterialPage]
+    var mistakes: [Mistake]
+    var reviewLogs: [ReviewLog]
+    var knowledgeCards: [KnowledgeCard]
+    var aiCacheEntries: [AICacheEntry]
+    var aiUsageLogs: [AIUsageLog]
+    var courseLinks: [CourseLink]
+    var examPlans: [ExamPlan]
+    var checkIns: [CheckIn]
+    var images: [String: String]
+}
+
+enum BackupError: LocalizedError {
+    case unsupportedVersion
+    case invalidFile(String)
+    case brokenReference
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion:
+            return "不支持的备份版本"
+        case .invalidFile(let message):
+            return message
+        case .brokenReference:
+            return "备份文件存在损坏的引用关系"
+        }
+    }
+}
+
 enum BackupService {
-    static func exportData(context: ModelContext) throws -> Data {
-        let materials = try context.fetch(FetchDescriptor<StudyMaterial>())
-        let mistakes = try context.fetch(FetchDescriptor<Mistake>())
-        let reviewLogs = try context.fetch(FetchDescriptor<ReviewLog>())
-        let aiCacheEntries = try context.fetch(FetchDescriptor<AICacheEntry>())
-        let aiUsageLogs = try context.fetch(FetchDescriptor<AIUsageLog>())
-        let courseLinks = try context.fetch(FetchDescriptor<CourseLink>())
-        let examPlans = try context.fetch(FetchDescriptor<ExamPlan>())
-        let checkIns = try context.fetch(FetchDescriptor<StudyCheckIn>())
+    static func suggestedFileName() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "学习备份-\(formatter.string(from: Date()))"
+    }
 
-        var imageNames = Set<String>()
-
-        for material in materials {
-            for page in material.pages {
-                if !page.imageFileName.isEmpty {
-                    imageNames.insert(page.imageFileName)
-                }
-            }
+    static func exportData(database: AppDatabase) throws -> Data {
+        let (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns) = try database.write { db in
+            let materials = try Material.fetchAll(db)
+            let materialPages = try MaterialPage.fetchAll(db)
+            let mistakes = try Mistake.fetchAll(db)
+            let reviewLogs = try ReviewLog.fetchAll(db)
+            let knowledgeCards = try KnowledgeCard.fetchAll(db)
+            let aiCacheEntries = try AICacheEntry.fetchAll(db)
+            let aiUsageLogs = try AIUsageLog.fetchAll(db)
+            let courseLinks = try CourseLink.fetchAll(db)
+            let examPlans = try ExamPlan.fetchAll(db)
+            let checkIns = try CheckIn.fetchAll(db)
+            return (materials, materialPages, mistakes, reviewLogs, knowledgeCards, aiCacheEntries, aiUsageLogs, courseLinks, examPlans, checkIns)
         }
 
+        var imageNames = Set<String>()
+        for page in materialPages where !page.imagePath.isEmpty {
+            imageNames.insert(page.imagePath)
+        }
         for mistake in mistakes {
-            if !mistake.imageFileName.isEmpty {
-                imageNames.insert(mistake.imageFileName)
-            }
-            if !mistake.cleanImageFileName.isEmpty {
-                imageNames.insert(mistake.cleanImageFileName)
-            }
+            if !mistake.imagePath.isEmpty { imageNames.insert(mistake.imagePath) }
+            if !mistake.cleanImagePath.isEmpty { imageNames.insert(mistake.cleanImagePath) }
         }
 
         var images: [String: String] = [:]
@@ -211,321 +96,436 @@ enum BackupService {
             }
         }
 
-        let materialDTOs = materials.map { material in
-            MaterialDTO(
-                id: material.id,
-                title: material.title,
-                subjectRaw: material.subjectRaw,
-                grade: material.grade,
-                chapter: material.chapter,
-                createdAt: material.createdAt,
-                updatedAt: material.updatedAt,
-                pages: material.pages
-                    .sorted { $0.pageIndex < $1.pageIndex }
-                    .map { page in
-                        PageDTO(
-                            id: page.id,
-                            pageIndex: page.pageIndex,
-                            imageFileName: page.imageFileName,
-                            ocrText: page.ocrText,
-                            correctedText: page.correctedText,
-                            latexText: page.latexText,
-                            createdAt: page.createdAt
-                        )
-                    }
-            )
-        }
-
-        let mistakeDTOs = mistakes.map { mistake in
-            MistakeDTO(
-                id: mistake.id,
-                subjectRaw: mistake.subjectRaw,
-                grade: mistake.grade,
-                chapter: mistake.chapter,
-                questionText: mistake.questionText,
-                questionLatex: mistake.questionLatex,
-                myWrongAnswer: mistake.myWrongAnswer,
-                correctAnswer: mistake.correctAnswer,
-                errorReasonRaw: mistake.errorReasonRaw,
-                knowledgePoints: mistake.knowledgePoints,
-                masteryRaw: mistake.masteryRaw,
-                reflection: mistake.reflection,
-                imageFileName: mistake.imageFileName,
-                cleanImageFileName: mistake.cleanImageFileName,
-                sourcePageID: mistake.sourcePageID,
-                consecutiveCorrect: mistake.consecutiveCorrect,
-                wrongCount: mistake.wrongCount,
-                reviewCount: mistake.reviewCount,
-                intervalDays: mistake.intervalDays,
-                easeFactor: mistake.easeFactor,
-                nextReviewDate: mistake.nextReviewDate,
-                lastReviewDate: mistake.lastReviewDate,
-                totalTimeSeconds: mistake.totalTimeSeconds,
-                createdAt: mistake.createdAt,
-                updatedAt: mistake.updatedAt
-            )
-        }
-
-        let reviewLogDTOs = reviewLogs.map { item in
-            ReviewLogDTO(
-                id: item.id,
-                mistakeID: item.mistakeID,
-                reviewedAt: item.reviewedAt,
-                wasCorrect: item.wasCorrect,
-                timeSeconds: item.timeSeconds,
-                note: item.note
-            )
-        }
-
-        let aiCacheDTOs = aiCacheEntries.map { item in
-            AICacheDTO(
-                id: item.id,
-                cacheKey: item.cacheKey,
-                promptText: item.promptText,
-                responseText: item.responseText,
-                modelName: item.modelName,
-                createdAt: item.createdAt
-            )
-        }
-
-        let aiUsageDTOs = aiUsageLogs.map { item in
-            AIUsageDTO(
-                id: item.id,
-                usedAt: item.usedAt,
-                modelName: item.modelName,
-                purpose: item.purpose
-            )
-        }
-
-        let courseLinkDTOs = courseLinks.map { item in
-            CourseLinkDTO(
-                id: item.id,
-                title: item.title,
-                urlString: item.urlString,
-                subjectRaw: item.subjectRaw,
-                knowledgePoints: item.knowledgePoints,
-                watched: item.watched,
-                createdAt: item.createdAt
-            )
-        }
-
-        let examPlanDTOs = examPlans.map { item in
-            ExamPlanDTO(
-                id: item.id,
-                title: item.title,
-                examDate: item.examDate,
-                subjectRaw: item.subjectRaw,
-                createdAt: item.createdAt
-            )
-        }
-
-        let checkInDTOs = checkIns.map { item in
-            CheckInDTO(
-                id: item.id,
-                date: item.date,
-                minutes: item.minutes
-            )
-        }
-
-        let backup = BackupFile(
+        let backup = BackupV2(
             exportedAt: Date(),
-            materials: materialDTOs,
-            mistakes: mistakeDTOs,
-            reviewLogs: reviewLogDTOs,
-            aiCache: aiCacheDTOs,
-            aiUsage: aiUsageDTOs,
-            courseLinks: courseLinkDTOs,
-            examPlans: examPlanDTOs,
-            checkIns: checkInDTOs,
+            materials: materials,
+            materialPages: materialPages,
+            mistakes: mistakes,
+            reviewLogs: reviewLogs,
+            knowledgeCards: knowledgeCards,
+            aiCacheEntries: aiCacheEntries,
+            aiUsageLogs: aiUsageLogs,
+            courseLinks: courseLinks,
+            examPlans: examPlans,
+            checkIns: checkIns,
             images: images
         )
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(backup)
     }
 
-    static func importData(_ data: Data, context: ModelContext) throws {
+    static func importData(_ data: Data, database: AppDatabase) throws {
+        let peekDecoder = JSONDecoder()
+        guard let peek = try? peekDecoder.decode(Peek.self, from: data) else {
+            throw BackupError.invalidFile("备份文件无法识别或已损坏")
+        }
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let backup = try decoder.decode(BackupFile.self, from: data)
 
-        // 先把图片全部写好（覆盖写），写失败时旧数据原封不动
-        for (fileName, base64) in backup.images {
-            guard let imageData = Data(base64Encoded: base64) else { continue }
-            try ImageStore.write(data: imageData, fileName: fileName)
-        }
+        if peek.format == "personal-study-backup" {
+            let backup: BackupV2
+            do {
+                backup = try decoder.decode(BackupV2.self, from: data)
+            } catch {
+                throw BackupError.invalidFile("备份文件无法识别或已损坏")
+            }
 
-        try deleteAll(ReviewLog.self, context: context)
-        try deleteAll(AIUsageLog.self, context: context)
-        try deleteAll(AICacheEntry.self, context: context)
-        try deleteAll(CourseLink.self, context: context)
-        try deleteAll(ExamPlan.self, context: context)
-        try deleteAll(StudyCheckIn.self, context: context)
-        try deleteAll(Mistake.self, context: context)
-        try deleteAll(MaterialPage.self, context: context)
-        try deleteAll(StudyMaterial.self, context: context)
+            guard backup.version == 2 else {
+                throw BackupError.unsupportedVersion
+            }
 
-        for dto in backup.materials {
-            let material = StudyMaterial(
-                id: dto.id,
-                title: dto.title,
-                subjectRaw: dto.subjectRaw,
-                grade: dto.grade,
-                chapter: dto.chapter,
-                createdAt: dto.createdAt,
-                updatedAt: dto.updatedAt
+            let materialIDs = Set(backup.materials.map(\.id))
+            for page in backup.materialPages {
+                guard materialIDs.contains(page.materialId) else {
+                    throw BackupError.brokenReference
+                }
+            }
+
+            let mistakeIDs = Set(backup.mistakes.map(\.id))
+            for log in backup.reviewLogs {
+                guard mistakeIDs.contains(log.mistakeId) else {
+                    throw BackupError.brokenReference
+                }
+            }
+
+            try replaceAll(
+                materials: backup.materials,
+                materialPages: backup.materialPages,
+                mistakes: backup.mistakes,
+                reviewLogs: backup.reviewLogs,
+                knowledgeCards: backup.knowledgeCards,
+                aiCacheEntries: backup.aiCacheEntries,
+                aiUsageLogs: backup.aiUsageLogs,
+                courseLinks: backup.courseLinks,
+                examPlans: backup.examPlans,
+                checkIns: backup.checkIns,
+                images: backup.images,
+                database: database
             )
-            context.insert(material)
+        } else {
+            let legacy: LegacyBackup
+            do {
+                legacy = try decoder.decode(LegacyBackup.self, from: data)
+            } catch {
+                throw BackupError.invalidFile("备份文件无法识别或已损坏")
+            }
 
-            var pages: [MaterialPage] = []
-            for pageDTO in dto.pages {
-                let page = MaterialPage(
-                    id: pageDTO.id,
-                    pageIndex: pageDTO.pageIndex,
-                    imageFileName: pageDTO.imageFileName,
-                    ocrText: pageDTO.ocrText,
-                    correctedText: pageDTO.correctedText,
-                    latexText: pageDTO.latexText,
-                    createdAt: pageDTO.createdAt
+            let materials = legacy.materials.map { m in
+                Material(
+                    id: m.id.uuidString,
+                    title: m.title,
+                    subjectRaw: m.subjectRaw,
+                    grade: m.grade,
+                    chapter: m.chapter,
+                    createdAt: m.createdAt,
+                    updatedAt: m.updatedAt
                 )
-                page.material = material
-                context.insert(page)
-                pages.append(page)
             }
-            material.pages = pages
-        }
 
-        for dto in backup.mistakes {
-            let mistake = Mistake(
-                id: dto.id,
-                subjectRaw: dto.subjectRaw,
-                grade: dto.grade,
-                chapter: dto.chapter,
-                questionText: dto.questionText,
-                questionLatex: dto.questionLatex,
-                myWrongAnswer: dto.myWrongAnswer,
-                correctAnswer: dto.correctAnswer,
-                errorReasonRaw: dto.errorReasonRaw,
-                knowledgePoints: dto.knowledgePoints,
-                masteryRaw: dto.masteryRaw,
-                reflection: dto.reflection,
-                imageFileName: dto.imageFileName,
-                cleanImageFileName: dto.cleanImageFileName,
-                sourcePageID: dto.sourcePageID,
-                consecutiveCorrect: dto.consecutiveCorrect,
-                wrongCount: dto.wrongCount,
-                reviewCount: dto.reviewCount,
-                intervalDays: dto.intervalDays,
-                easeFactor: dto.easeFactor,
-                nextReviewDate: dto.nextReviewDate,
-                lastReviewDate: dto.lastReviewDate,
-                totalTimeSeconds: dto.totalTimeSeconds,
-                createdAt: dto.createdAt,
-                updatedAt: dto.updatedAt
-            )
-            context.insert(mistake)
-        }
-
-        for dto in backup.reviewLogs {
-            let reviewLog = ReviewLog(
-                id: dto.id,
-                mistakeID: dto.mistakeID,
-                reviewedAt: dto.reviewedAt,
-                wasCorrect: dto.wasCorrect,
-                timeSeconds: dto.timeSeconds,
-                note: dto.note
-            )
-            context.insert(reviewLog)
-        }
-
-        for dto in backup.aiCache {
-            let entry = AICacheEntry(
-                id: dto.id,
-                cacheKey: dto.cacheKey,
-                promptText: dto.promptText,
-                responseText: dto.responseText,
-                modelName: dto.modelName,
-                createdAt: dto.createdAt
-            )
-            context.insert(entry)
-        }
-
-        for dto in backup.aiUsage {
-            let log = AIUsageLog(
-                id: dto.id,
-                usedAt: dto.usedAt,
-                modelName: dto.modelName,
-                purpose: dto.purpose
-            )
-            context.insert(log)
-        }
-
-        for dto in backup.courseLinks {
-            let link = CourseLink(
-                id: dto.id,
-                title: dto.title,
-                urlString: dto.urlString,
-                subjectRaw: dto.subjectRaw,
-                knowledgePoints: dto.knowledgePoints,
-                watched: dto.watched,
-                createdAt: dto.createdAt
-            )
-            context.insert(link)
-        }
-
-        for dto in backup.examPlans {
-            let plan = ExamPlan(
-                id: dto.id,
-                title: dto.title,
-                examDate: dto.examDate,
-                subjectRaw: dto.subjectRaw,
-                createdAt: dto.createdAt
-            )
-            context.insert(plan)
-        }
-
-        for dto in backup.checkIns {
-            let checkIn = StudyCheckIn(
-                id: dto.id,
-                date: dto.date,
-                minutes: dto.minutes
-            )
-            context.insert(checkIn)
-        }
-
-        try context.save()
-
-        // 清理导入后无引用的孤儿图片
-        var referenced = Set<String>()
-        for material in backup.materials {
-            for page in material.pages where !page.imageFileName.isEmpty {
-                referenced.insert(page.imageFileName)
+            let materialPages = legacy.materials.flatMap { m in
+                m.pages.map { p in
+                    MaterialPage(
+                        id: p.id.uuidString,
+                        materialId: m.id.uuidString,
+                        pageIndex: p.pageIndex,
+                        imagePath: p.imageFileName,
+                        ocrText: p.ocrText,
+                        correctedText: p.correctedText,
+                        latexText: p.latexText,
+                        createdAt: p.createdAt
+                    )
+                }
             }
-        }
-        for mistake in backup.mistakes {
-            if !mistake.imageFileName.isEmpty { referenced.insert(mistake.imageFileName) }
-            if !mistake.cleanImageFileName.isEmpty { referenced.insert(mistake.cleanImageFileName) }
-        }
-        for fileName in ImageStore.allFileNames() where !referenced.contains(fileName) {
-            ImageStore.delete(fileName: fileName)
+
+            let mistakes = legacy.mistakes.map { m in
+                let kpJSON: String
+                if let data = try? JSONEncoder().encode(m.knowledgePoints),
+                   let str = String(data: data, encoding: .utf8) {
+                    kpJSON = str
+                } else {
+                    kpJSON = "[]"
+                }
+                let errorReason = m.errorReasonRaw == "没思路" ? "方法缺失" : m.errorReasonRaw
+                let interval = Int(max(1.0, round(m.intervalDays)))
+                return Mistake(
+                    id: m.id.uuidString,
+                    subjectRaw: m.subjectRaw,
+                    grade: m.grade,
+                    chapter: m.chapter,
+                    questionText: m.questionText,
+                    questionLatex: m.questionLatex,
+                    myWrongAnswer: m.myWrongAnswer,
+                    correctAnswer: m.correctAnswer,
+                    errorReasonRaw: errorReason,
+                    knowledgePointsJSON: kpJSON,
+                    masteryRaw: m.masteryRaw,
+                    reflection: m.reflection,
+                    imagePath: m.imageFileName,
+                    cleanImagePath: m.cleanImageFileName,
+                    sourcePageId: m.sourcePageID?.uuidString,
+                    consecutiveCorrect: m.consecutiveCorrect,
+                    wrongCount: m.wrongCount,
+                    reviewCount: m.reviewCount,
+                    intervalDays: interval,
+                    nextReviewDate: m.nextReviewDate,
+                    lastReviewDate: m.lastReviewDate,
+                    totalTimeSeconds: m.totalTimeSeconds,
+                    createdAt: m.createdAt,
+                    updatedAt: m.updatedAt
+                )
+            }
+
+            let reviewLogs = legacy.reviewLogs.map { r in
+                ReviewLog(
+                    id: r.id.uuidString,
+                    mistakeId: r.mistakeID.uuidString,
+                    reviewedAt: r.reviewedAt,
+                    resultRaw: r.wasCorrect ? "独立做对" : "做错",
+                    timeSeconds: r.timeSeconds,
+                    note: r.note
+                )
+            }
+
+            let aiCacheEntries = legacy.aiCache.map { c in
+                AICacheEntry(
+                    id: c.id.uuidString,
+                    cacheKey: c.cacheKey,
+                    taskType: "legacy",
+                    modelName: c.modelName,
+                    responseText: c.responseText,
+                    createdAt: c.createdAt,
+                    lastUsedAt: c.createdAt
+                )
+            }
+
+            let aiUsageLogs = legacy.aiUsage.map { u in
+                AIUsageLog(
+                    id: u.id.uuidString,
+                    usedAt: u.usedAt,
+                    modelName: u.modelName,
+                    purpose: u.purpose,
+                    success: true,
+                    cacheHit: false
+                )
+            }
+
+            let courseLinks = legacy.courseLinks.map { c in
+                let kpJSON: String
+                if let data = try? JSONEncoder().encode(c.knowledgePoints),
+                   let str = String(data: data, encoding: .utf8) {
+                    kpJSON = str
+                } else {
+                    kpJSON = "[]"
+                }
+                return CourseLink(
+                    id: c.id.uuidString,
+                    title: c.title,
+                    urlString: c.urlString,
+                    subjectRaw: c.subjectRaw,
+                    knowledgePointsJSON: kpJSON,
+                    watched: c.watched,
+                    createdAt: c.createdAt
+                )
+            }
+
+            let examPlans = legacy.examPlans.map { e in
+                ExamPlan(
+                    id: e.id.uuidString,
+                    title: e.title,
+                    examDate: e.examDate,
+                    subjectRaw: e.subjectRaw,
+                    createdAt: e.createdAt
+                )
+            }
+
+            let checkIns = legacy.checkIns.map { c in
+                CheckIn(
+                    id: c.id.uuidString,
+                    date: c.date,
+                    minutes: c.minutes
+                )
+            }
+
+            try replaceAll(
+                materials: materials,
+                materialPages: materialPages,
+                mistakes: mistakes,
+                reviewLogs: reviewLogs,
+                knowledgeCards: [],
+                aiCacheEntries: aiCacheEntries,
+                aiUsageLogs: aiUsageLogs,
+                courseLinks: courseLinks,
+                examPlans: examPlans,
+                checkIns: checkIns,
+                images: legacy.images,
+                database: database
+            )
         }
     }
 
-    static func suggestedFileName() -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy-MM-dd"
-        return "学习备份-\(formatter.string(from: Date()))"
+    private static func replaceAll(
+        materials: [Material],
+        materialPages: [MaterialPage],
+        mistakes: [Mistake],
+        reviewLogs: [ReviewLog],
+        knowledgeCards: [KnowledgeCard],
+        aiCacheEntries: [AICacheEntry],
+        aiUsageLogs: [AIUsageLog],
+        courseLinks: [CourseLink],
+        examPlans: [ExamPlan],
+        checkIns: [CheckIn],
+        images: [String: String],
+        database: AppDatabase
+    ) throws {
+        var imageData: [String: Data] = [:]
+        for (name, base64) in images {
+            guard let data = Data(base64Encoded: base64) else {
+                throw BackupError.invalidFile("备份文件无法识别或已损坏")
+            }
+            imageData[name] = data
+        }
+
+        for (name, data) in imageData {
+            try ImageStore.write(data: data, fileName: name)
+        }
+
+        try database.write { db in
+            try ReviewLog.deleteAll(db)
+            try AIUsageLog.deleteAll(db)
+            try AICacheEntry.deleteAll(db)
+            try KnowledgeCard.deleteAll(db)
+            try CourseLink.deleteAll(db)
+            try ExamPlan.deleteAll(db)
+            try CheckIn.deleteAll(db)
+            try Mistake.deleteAll(db)
+            try MaterialPage.deleteAll(db)
+            try Material.deleteAll(db)
+
+            for material in materials {
+                try material.insert(db)
+            }
+            for page in materialPages {
+                try page.insert(db)
+            }
+            for mistake in mistakes {
+                try mistake.insert(db)
+            }
+            for log in reviewLogs {
+                try log.insert(db)
+            }
+            for card in knowledgeCards {
+                try card.insert(db)
+            }
+            for cache in aiCacheEntries {
+                try cache.insert(db)
+            }
+            for log in aiUsageLogs {
+                try log.insert(db)
+            }
+            for link in courseLinks {
+                try link.insert(db)
+            }
+            for plan in examPlans {
+                try plan.insert(db)
+            }
+            for checkIn in checkIns {
+                try checkIn.insert(db)
+            }
+        }
+
+        var referencedImages = Set<String>()
+        for page in materialPages where !page.imagePath.isEmpty {
+            referencedImages.insert(page.imagePath)
+        }
+        for mistake in mistakes {
+            if !mistake.imagePath.isEmpty { referencedImages.insert(mistake.imagePath) }
+            if !mistake.cleanImagePath.isEmpty { referencedImages.insert(mistake.cleanImagePath) }
+        }
+
+        for name in ImageStore.allFileNames() where !referencedImages.contains(name) {
+            ImageStore.delete(fileName: name)
+        }
+
+        database.bumpDataVersion()
     }
 
-    private static func deleteAll<T: PersistentModel>(_ type: T.Type, context: ModelContext) throws {
-        let descriptor = FetchDescriptor<T>()
-        let items = try context.fetch(descriptor)
-        for item in items {
-            context.delete(item)
-        }
+    private struct Peek: Decodable {
+        var format: String?
+        var version: Int?
+    }
+
+    private struct LegacyBackup: Decodable {
+        var exportedAt: Date
+        var materials: [LegacyMaterial]
+        var mistakes: [LegacyMistake]
+        var reviewLogs: [LegacyReviewLog]
+        var aiCache: [LegacyAICache]
+        var aiUsage: [LegacyAIUsage]
+        var courseLinks: [LegacyCourseLink]
+        var examPlans: [LegacyExamPlan]
+        var checkIns: [LegacyCheckIn]
+        var images: [String: String]
+    }
+
+    private struct LegacyMaterial: Decodable {
+        var id: UUID
+        var title: String
+        var subjectRaw: String
+        var grade: String
+        var chapter: String
+        var createdAt: Date
+        var updatedAt: Date
+        var pages: [LegacyPage]
+    }
+
+    private struct LegacyPage: Decodable {
+        var id: UUID
+        var pageIndex: Int
+        var imageFileName: String
+        var ocrText: String
+        var correctedText: String
+        var latexText: String
+        var createdAt: Date
+    }
+
+    private struct LegacyMistake: Decodable {
+        var id: UUID
+        var subjectRaw: String
+        var grade: String
+        var chapter: String
+        var questionText: String
+        var questionLatex: String
+        var myWrongAnswer: String
+        var correctAnswer: String
+        var errorReasonRaw: String
+        var knowledgePoints: [String]
+        var masteryRaw: String
+        var reflection: String
+        var imageFileName: String
+        var cleanImageFileName: String
+        var sourcePageID: UUID?
+        var consecutiveCorrect: Int
+        var wrongCount: Int
+        var reviewCount: Int
+        var intervalDays: Double
+        var easeFactor: Double
+        var nextReviewDate: Date
+        var lastReviewDate: Date?
+        var totalTimeSeconds: Int
+        var createdAt: Date
+        var updatedAt: Date
+    }
+
+    private struct LegacyReviewLog: Decodable {
+        var id: UUID
+        var mistakeID: UUID
+        var reviewedAt: Date
+        var wasCorrect: Bool
+        var timeSeconds: Int
+        var note: String
+    }
+
+    private struct LegacyAICache: Decodable {
+        var id: UUID
+        var cacheKey: String
+        var promptText: String
+        var responseText: String
+        var modelName: String
+        var createdAt: Date
+    }
+
+    private struct LegacyAIUsage: Decodable {
+        var id: UUID
+        var usedAt: Date
+        var modelName: String
+        var purpose: String
+    }
+
+    private struct LegacyCourseLink: Decodable {
+        var id: UUID
+        var title: String
+        var urlString: String
+        var subjectRaw: String
+        var knowledgePoints: [String]
+        var watched: Bool
+        var createdAt: Date
+    }
+
+    private struct LegacyExamPlan: Decodable {
+        var id: UUID
+        var title: String
+        var examDate: Date
+        var subjectRaw: String
+        var createdAt: Date
+    }
+
+    private struct LegacyCheckIn: Decodable {
+        var id: UUID
+        var date: Date
+        var minutes: Int
     }
 }
