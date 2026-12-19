@@ -185,7 +185,7 @@ enum AIService {
 
                     if useCache, let hit = database.aiCacheLookup(cacheKey: cacheKey) {
                         if let dbWriter = database.dbWriter {
-                            try? dbWriter.write { db in
+                            try? await dbWriter.write { db in
                                 try AICacheEntry.filter(Column("cacheKey") == cacheKey)
                                     .updateAll(db, [Column("lastUsedAt").set(to: Date())])
                             }
