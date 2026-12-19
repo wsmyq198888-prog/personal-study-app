@@ -87,6 +87,9 @@ struct MaterialImportView: View {
     private var isBusy: Bool { isSaving || isImporting }
 
     @State private var alert: MaterialImportAlert?
+    @State private var duplicateTitle: String?
+    @State private var pendingMaterial: Material?
+    @State private var pendingPages: [MaterialPage] = []
     @State private var showScanner = false
     @State private var showPhotosPicker = false
     @State private var showFileImporter = false
@@ -218,6 +221,33 @@ struct MaterialImportView: View {
         }
         .onChange(of: photoItems) { _, newItems in
             Task { await loadPhotoItems(newItems) }
+        }
+        .confirmationDialog(
+            "疑似重复导入",
+            isPresented: Binding(get: { duplicateTitle != nil },
+                                 set: { if !$0 { duplicateTitle = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("仍要导入") {
+                if let material = pendingMaterial {
+                    finishSave(material: material, pages: pendingPages)
+                }
+                duplicateTitle = nil
+                pendingMaterial = nil
+                pendingPages = []
+            }
+            Button("取消导入", role: .cancel) {
+                for page in pendingPages where !page.imagePath.isEmpty {
+                    ImageStore.delete(fileName: page.imagePath)
+                }
+                DiagnosticLog.record(database: database, stage: "资料导入取消重复",
+                                     message: "与已有资料《\(duplicateTitle ?? "")》内容相同，用户取消")
+                duplicateTitle = nil
+                pendingMaterial = nil
+                pendingPages = []
+            }
+        } message: {
+            Text("这份资料和已有资料《\(duplicateTitle ?? "")》内容相同，重复导入会重复整理扣费。确定还要再导入一份吗？")
         }
         .alert(item: $alert) { item in
             switch item {
@@ -404,6 +434,7 @@ struct MaterialImportView: View {
         guard canSave else { return }
         isSaving = true
         progressText = "正在保存…"
+        let importStartedAt = Date()
         defer { isSaving = false; progressText = "" }
         do {
             let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -443,13 +474,44 @@ struct MaterialImportView: View {
                     latexText: ""
                 ))
             }
+            DiagnosticLog.record(database: database, taskId: "material-\(material.id)",
+                                 stage: "资料导入OCR完成", startedAt: importStartedAt,
+                                 message: "共 \(materialPages.count) 页")
+            // 内容哈希去重：与已有资料正文相同先提示，防重复入库与重复整理扣费
+            if let dup = ContentFingerprint.duplicateMaterialTitle(
+                database: database,
+                pageTexts: materialPages.map { $0.correctedText.isEmpty ? $0.ocrText : $0.correctedText }) {
+                pendingMaterial = material
+                pendingPages = materialPages
+                duplicateTitle = dup
+                DiagnosticLog.record(database: database, taskId: "material-\(material.id)",
+                                     stage: "资料导入疑似重复", startedAt: importStartedAt,
+                                     message: "与已有资料《\(dup)》内容相同，等待用户确认")
+                return
+            }
+            finishSave(material: material, pages: materialPages)
+        } catch {
+            DiagnosticLog.record(database: database, stage: "资料导入失败",
+                                 startedAt: importStartedAt, error: error)
+            alert = .error(chineseErrorMessage(error))
+        }
+    }
+
+    @MainActor
+    private func finishSave(material: Material, pages materialPages: [MaterialPage]) {
+        do {
             try database.saveMaterial(material, pages: materialPages)
             database.bumpDataVersion()
+            DiagnosticLog.record(database: database, taskId: "material-\(material.id)",
+                                 stage: "资料导入完成",
+                                 message: "《\(material.title)》共 \(materialPages.count) 页")
             // Agent 自动整理：分类/标签/摘要/知识卡草稿/逐页知识地图（后台，可取消）
             AgentCenter.shared.enqueueMaterial(database: database, materialId: material.id)
             onSaved()
             dismiss()
         } catch {
+            DiagnosticLog.record(database: database, taskId: "material-\(material.id)",
+                                 stage: "资料导入保存失败", error: error)
             alert = .error(chineseErrorMessage(error))
         }
     }

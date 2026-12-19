@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 11
+    static let schemaVersion = 12
 
     init() {
         do {
@@ -548,6 +548,43 @@ final class AppDatabase: ObservableObject {
                 t.column("updatedAt", .datetime)
             }
             try db.create(index: "idx_knowledge_base_subject", on: "knowledge_base", columns: ["subjectRaw", "unit", "section"])
+        }
+
+
+        migrator.registerMigration("v12") { db in
+            // 阶段1·稳定性：任务队列幂等/状态机字段 + 本地诊断日志表。
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份 study.sqlite（含 WAL）。
+            // 诊断日志与任务状态均为本地派生数据，不进备份，旧备份导入不受影响。
+            try db.alter(table: "agent_tasks") { t in
+                t.add(column: "idempotencyKey", .text).notNull().defaults(to: "")
+                t.add(column: "attemptCount", .integer).notNull().defaults(to: 0)
+                t.add(column: "lastError", .text).notNull().defaults(to: "")
+                t.add(column: "heartbeatAt", .datetime)
+            }
+            try db.execute(sql: "UPDATE agent_tasks SET idempotencyKey = id WHERE idempotencyKey = ''")
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_tasks_idempotency
+                ON agent_tasks(idempotencyKey) WHERE idempotencyKey <> ''
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_agent_tasks_status
+                ON agent_tasks(status, updatedAt)
+                """)
+            try db.create(table: "diagnostic_logs") { t in
+                t.column("id", .text).primaryKey()
+                t.column("taskId", .text).notNull().defaults(to: "")
+                t.column("stage", .text).notNull().defaults(to: "")
+                t.column("durationMs", .integer).notNull().defaults(to: 0)
+                t.column("model", .text).notNull().defaults(to: "")
+                t.column("errorType", .text).notNull().defaults(to: "")
+                t.column("message", .text).notNull().defaults(to: "")
+                t.column("snippet", .text).notNull().defaults(to: "")
+                t.column("createdAt", .datetime)
+            }
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_diagnostic_logs_created
+                ON diagnostic_logs(createdAt DESC)
+                """)
         }
 
         try migrator.migrate(pool)

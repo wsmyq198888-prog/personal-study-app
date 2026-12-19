@@ -76,6 +76,7 @@ enum AgentError: LocalizedError {
 func chineseErrorMessage(_ error: Error) -> String {
     if let e = error as? LocalizedError, let d = e.errorDescription,
        d.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) { return d }
+    if error is CancellationError { return "已取消" }
     if error is DecodingError { return "AI 返回的内容格式不对，我没读懂，点重试再试一次" }
     if let u = error as? URLError {
         switch u.code {
@@ -90,8 +91,19 @@ func chineseErrorMessage(_ error: Error) -> String {
 enum AgentJSON {
     /// 剥离 markdown 代码块，提取首个配平的 JSON 对象（容忍前后多余文字）
     static func extractObject(from text: String) -> String? {
-        var t = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
-        guard let start = t.firstIndex(of: "{") else { return nil }
+        extractBalanced(from: text, open: "{", close: "}")
+    }
+
+    /// 提取首个配平的 JSON 数组（网课推荐/检索扩展等数组型返回统一走这里）
+    static func extractArray(from text: String) -> String? {
+        extractBalanced(from: text, open: "[", close: "]")
+    }
+
+    private static func extractBalanced(from text: String, open: Character, close: Character) -> String? {
+        var t = text.replacingOccurrences(of: "```json", with: "")
+            .replacingOccurrences(of: "```JSON", with: "")
+            .replacingOccurrences(of: "```", with: "")
+        guard let start = t.firstIndex(of: open) else { return nil }
         t = String(t[start...])
         var depth = 0; var inString = false; var escaped = false
         for idx in t.indices {
@@ -100,17 +112,61 @@ enum AgentJSON {
             if ch == "\\" && inString { escaped = true; continue }
             if ch == "\"" { inString.toggle(); continue }
             if inString { continue }
-            if ch == "{" { depth += 1 }
-            if ch == "}" { depth -= 1; if depth == 0 { return String(t[...idx]) } }
+            if ch == open { depth += 1 }
+            if ch == close { depth -= 1; if depth == 0 { return String(t[...idx]) } }
         }
         return nil // 截断未配平
     }
-    /// 健壮解码：提取对象 + 去尾逗号修复，失败返回 nil 不抛英文错误
+
+    /// 修复常见尾逗号（含空白变体），不改变字符串内容语义的保守修复
+    static func repairTrailingCommas(_ json: String) -> String {
+        var out = json
+        for pair in [(",}", "}"), (",]", "]"), (", }", "}"), (", ]", "]"),
+                     (",\n}", "}"), (",\n]", "]")] {
+            out = out.replacingOccurrences(of: pair.0, with: pair.1)
+        }
+        return out
+    }
+
+    /// 健壮解码对象：提取 + 修复，失败返回 nil 不抛英文错误
     static func decode<T: Decodable>(_ type: T.Type, from text: String) -> T? {
-        guard var json = extractObject(from: text) else { return nil }
-        json = json.replacingOccurrences(of: ",}", with: "}").replacingOccurrences(of: ",]", with: "]")
-        guard let data = json.data(using: .utf8) else { return nil }
+        guard let json = extractObject(from: text) else { return nil }
+        guard let data = repairTrailingCommas(json).data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
+    }
+
+    /// 健壮解码数组：提取 + 修复，失败返回 nil
+    static func decodeArray<T: Decodable>(_ type: [T].Type, from text: String) -> [T]? {
+        guard let json = extractArray(from: text) else { return nil }
+        guard let data = repairTrailingCommas(json).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    /// 健壮解码为字典（切题/变式题等动态字段场景统一走这里，不再各写一套）
+    static func dictionary(from text: String) -> [String: Any]? {
+        guard let json = extractObject(from: text),
+              let data = repairTrailingCommas(json).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else { return nil }
+        return dict
+    }
+
+    /// 业务校验小工具：字符串去空白后非空
+    static func isNonEmpty(_ value: String?) -> Bool {
+        !(value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 业务校验：过滤空字符串并去重（保序）
+    static func cleanedStrings(_ values: [String], limit: Int = 20) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in values {
+            let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !v.isEmpty, seen.insert(v.lowercased()).inserted else { continue }
+            out.append(v)
+            if out.count >= limit { break }
+        }
+        return out
     }
 }
 
@@ -289,6 +345,7 @@ final class AgentCenter: ObservableObject {
     @Published var lastMessage: String = ""
 
     private var tasks: [String: Task<Void, Never>] = [:]
+    private var didResumeOnce = false
 
     private init() {}
 
@@ -302,14 +359,21 @@ final class AgentCenter: ObservableObject {
         let jobId = UUID().uuidString
         jobs.append(AgentJob(id: jobId, kind: "material", targetId: materialId,
                              title: "资料整理", statusText: "排队中…", isRunning: true, isFailed: false))
+        // 先落库 pending：杀进程/锁屏被回收后，下次打开自动续跑，不丢任务
+        upsertTask(database: database, kind: "material", targetId: materialId,
+                   status: "pending", resultText: "", userNote: "")
 
         guard UserDefaults.standard.agentEnabled else {
             updateJob(jobId, statusText: "Agent 已关闭", running: false, failed: false)
+            upsertTask(database: database, kind: "material", targetId: materialId,
+                       status: "skipped", resultText: "Agent 已关闭", userNote: "")
             lastMessage = "Agent 现在是关着的，资料先替你存好了，开了 Agent 再整理。"
             return
         }
         guard UserDefaults.standard.agentAutoOrganize else {
             updateJob(jobId, statusText: "自动整理已关闭", running: false, failed: false)
+            upsertTask(database: database, kind: "material", targetId: materialId,
+                       status: "skipped", resultText: "自动整理已关闭", userNote: "")
             lastMessage = "自动整理关着呢，资料已保存，需要时在资料页手动点一下整理。"
             return
         }
@@ -324,10 +388,17 @@ final class AgentCenter: ObservableObject {
             return
         }
 
+        upsertTask(database: database, kind: "material", targetId: materialId,
+                   status: "running", resultText: "", userNote: "", attemptDelta: 1)
+        let startedAt = Date()
+        DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                             stage: "资料整理开始", model: config.model)
         let task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.runMaterialJob(jobId: jobId, database: database, materialId: materialId, config: config)
+                DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                     stage: "资料整理完成", startedAt: startedAt, model: config.model)
                 // 整理完成后自动串联题库+知识库提取，用户不用再手动点建库
                 if UserDefaults.standard.agentEnabled && UserDefaults.standard.agentAutoBank {
                     AgentBankCenter.shared.enqueueBuildMaterial(database: database, materialId: materialId)
@@ -336,12 +407,17 @@ final class AgentCenter: ObservableObject {
                 self.updateJob(jobId, statusText: "已取消", running: false, failed: false)
                 self.upsertTask(database: database, kind: "material", targetId: materialId,
                                 status: "skipped", resultText: "已取消", userNote: "")
+                DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                     stage: "资料整理取消", startedAt: startedAt, model: config.model)
             } catch {
                 let msg = chineseErrorMessage(error)
                 self.updateJob(jobId, statusText: msg, running: false, failed: true)
                 self.upsertTask(database: database, kind: "material", targetId: materialId,
                                 status: "failed", resultText: msg, userNote: "")
                 self.lastMessage = msg
+                DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                     stage: "资料整理失败", startedAt: startedAt,
+                                     model: config.model, error: error)
             }
             self.tasks[jobId] = nil
         }
@@ -356,9 +432,13 @@ final class AgentCenter: ObservableObject {
         let jobId = UUID().uuidString
         jobs.append(AgentJob(id: jobId, kind: "mistake", targetId: mistakeId,
                              title: "错题分析", statusText: "排队中…", isRunning: true, isFailed: false))
+        upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                   status: "pending", resultText: "", userNote: userNote)
 
         guard UserDefaults.standard.agentEnabled else {
             updateJob(jobId, statusText: "Agent 已关闭", running: false, failed: false)
+            upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                       status: "skipped", resultText: "Agent 已关闭", userNote: userNote)
             lastMessage = "Agent 现在是关着的，错题先存着，开了再分析。"
             return
         }
@@ -374,23 +454,33 @@ final class AgentCenter: ObservableObject {
         }
 
         upsertTask(database: database, kind: "mistake", targetId: mistakeId,
-                   status: "running", resultText: "", userNote: userNote)
+                   status: "running", resultText: "", userNote: userNote, attemptDelta: 1)
+        let startedAt = Date()
+        DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                             stage: "错题分析开始", model: config.model)
 
         let task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.runMistakeJob(jobId: jobId, database: database, mistakeId: mistakeId,
                                              userNote: userNote, config: config)
+                DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                     stage: "错题分析完成", startedAt: startedAt, model: config.model)
             } catch is CancellationError {
                 self.updateJob(jobId, statusText: "已取消", running: false, failed: false)
                 self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
                                 status: "skipped", resultText: "已取消", userNote: userNote)
+                DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                     stage: "错题分析取消", startedAt: startedAt, model: config.model)
             } catch {
                 let msg = chineseErrorMessage(error)
                 self.updateJob(jobId, statusText: msg, running: false, failed: true)
                 self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
                                 status: "failed", resultText: msg, userNote: userNote)
                 self.lastMessage = msg
+                DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                     stage: "错题分析失败", startedAt: startedAt,
+                                     model: config.model, error: error)
             }
             self.tasks[jobId] = nil
         }
@@ -402,17 +492,53 @@ final class AgentCenter: ObservableObject {
         if job.kind == "material" {
             enqueueMaterial(database: database, materialId: job.targetId)
         } else if job.kind == "mistake" {
-            enqueueMistakeAnalysis(database: database, mistakeId: job.targetId, userNote: "")
+            // 重试保留学生当时口述的卡点，不丢上下文
+            let savedNote: String? = try? database.agentRead { db in
+                try String.fetchOne(db, sql: "SELECT userNote FROM agent_tasks WHERE id = ?",
+                                    arguments: ["mistake-\(job.targetId)"])
+            }
+            enqueueMistakeAnalysis(database: database, mistakeId: job.targetId,
+                                   userNote: savedNote ?? "")
         }
     }
 
-    func cancelJob(_ id: String) {
+    /// 打开 App 时续跑上次被杀进程/锁屏打断的任务（pending/running）。
+    /// 幂等：整理/分析写入均不覆盖用户已改内容，题库 contentHash 去重，
+    /// AI 相同请求走缓存键，不重复入库、不重复扣费。asking 等用户确认，不自动跑。
+    func resumePendingTasks(database: AppDatabase) {
+        guard !didResumeOnce else { return }
+        didResumeOnce = true
+        let pending = TaskQueueStore.resumableTasks(database: database)
+        guard !pending.isEmpty else { return }
+        DiagnosticLog.record(database: database, stage: "任务续跑",
+                             message: "发现 \(pending.count) 个未完成任务，自动续跑")
+        lastMessage = "上次有 \(pending.count) 个任务没跑完，正在自动续上，不用重复导入。"
+        for task in pending {
+            switch task.kind {
+            case "material":
+                enqueueMaterial(database: database, materialId: task.targetId)
+            case "mistake":
+                enqueueMistakeAnalysis(database: database, mistakeId: task.targetId,
+                                       userNote: task.userNote)
+            case "bank-material":
+                AgentBankCenter.shared.enqueueBuildMaterial(database: database, materialId: task.targetId)
+            case "bank":
+                AgentBankCenter.shared.enqueueBuildAll(database: database)
+            default:
+                upsertTask(database: database, kind: task.kind, targetId: task.targetId,
+                           status: "skipped", resultText: "未知任务类型，已跳过", userNote: task.userNote)
+            }
+        }
+    }
+
+    func cancelJob(_ id: String, database: AppDatabase? = nil) {
         guard let job = jobs.first(where: { $0.id == id }) else { return }
         tasks[id]?.cancel()
         tasks[id] = nil
         updateJob(id, statusText: "已取消", running: false, failed: false)
-        if job.kind == "material" || job.kind == "mistake" {
-            _ = job
+        if let database, job.kind == "material" || job.kind == "mistake" {
+            upsertTask(database: database, kind: job.kind, targetId: job.targetId,
+                       status: "skipped", resultText: "已取消", userNote: "")
         }
     }
 
@@ -512,7 +638,22 @@ final class AgentCenter: ObservableObject {
             }
             draft = AgentJSON.decode(MaterialOrganizeDraft.self, from: retryBuffer)
         }
-        guard let draft else { throw AgentError.parseFailed }
+        guard let draft else {
+            DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                 stage: "资料整理解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: buffer)
+            throw AgentError.parseFailed
+        }
+        // 业务校验：字段全空说明 AI 没真正整理，按失败处理可重试，不静默写空结果
+        let hasContent = AgentJSON.isNonEmpty(draft.summary) || AgentJSON.isNonEmpty(draft.chapter)
+            || !AgentJSON.cleanedStrings(draft.tags + draft.knowledgePoints).isEmpty
+            || !draft.pages.isEmpty || !draft.cards.isEmpty
+        guard hasContent else {
+            DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                 stage: "资料整理校验失败", model: config.model,
+                                 errorType: "emptyDraft", snippet: buffer)
+            throw AgentError.parseFailed
+        }
 
         // 1. 更新资料
         var updated = material
@@ -720,7 +861,7 @@ final class AgentCenter: ObservableObject {
                                          messages: messages,
                                          purpose: "agent-mistake-analysis",
                                          contextId: mistakeId,
-                                         useCache: false,
+                                         useCache: true,
                                          database: database,
                                          maxTokens: 3000,
                                          forceStrongModel: true)
@@ -749,7 +890,30 @@ final class AgentCenter: ObservableObject {
             }
             draft = AgentJSON.decode(MistakeAnalysisDraft.self, from: retryBuffer)
         }
-        guard let draft else { throw AgentError.parseFailed }
+        guard let draft else {
+            DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                 stage: "错题分析解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: buffer)
+            throw AgentError.parseFailed
+        }
+        // 业务校验：非 unclear 时必须有讲解/答案/解法之一，否则按失败可重试，不写空分析
+        if !draft.unclear {
+            let hasAnalysis = AgentJSON.isNonEmpty(draft.explanation)
+                || AgentJSON.isNonEmpty(draft.correctAnswer)
+                || draft.methods.contains { AgentJSON.isNonEmpty($0.steps) }
+            guard hasAnalysis else {
+                DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                     stage: "错题分析校验失败", model: config.model,
+                                     errorType: "emptyDraft", snippet: buffer)
+                throw AgentError.parseFailed
+            }
+            if let raw = draft.errorReason, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               ErrorReason(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines)) == nil {
+                DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                     stage: "错题分析错因不合法已忽略", model: config.model,
+                                     errorType: "invalidErrorReason", snippet: raw)
+            }
+        }
 
         updateJob(jobId, statusText: "写回错题本…")
 
@@ -1009,25 +1173,11 @@ final class AgentCenter: ObservableObject {
     }
 
     private func upsertTask(database: AppDatabase, kind: String, targetId: String,
-                            status: String, resultText: String, userNote: String) {
-        let taskId = "\(kind)-\(targetId)"
-        let now = Date()
-        try? database.agentWrite { db in
-            let existingCreated = try Date.fetchOne(
-                db,
-                sql: "SELECT createdAt FROM agent_tasks WHERE id = ?",
-                arguments: [taskId]
-            )
-            try db.execute(
-                sql: """
-                INSERT OR REPLACE INTO agent_tasks
-                (id, kind, targetId, status, userNote, resultText, createdAt, updatedAt)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [taskId, kind, targetId, status, userNote, resultText,
-                            existingCreated ?? now, now]
-            )
-        }
+                            status: String, resultText: String, userNote: String,
+                            attemptDelta: Int = 0) {
+        TaskQueueStore.upsert(database: database, kind: kind, targetId: targetId,
+                              status: status, resultText: resultText, userNote: userNote,
+                              attemptDelta: attemptDelta)
     }
 
     private static func encodeStringArray(_ values: [String]) -> String {

@@ -794,19 +794,9 @@ struct SimilarQuestionsView: View {
         return resized.jpegData(compressionQuality: 0.8)
     }
 
-    private static func extractJSONObject(from text: String) -> String? {
-        guard let start = text.firstIndex(of: "{"),
-              let end = text.lastIndex(of: "}"),
-              start < end else { return nil }
-        return String(text[start...end])
-    }
-
     private static func parseGeneratedQuestions(from text: String) -> [GeneratedQuestion]? {
-        guard let jsonText = extractJSONObject(from: text),
-              let data = jsonText.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
-        }
+        // 统一走 AgentJSON 健壮解析
+        guard let root = AgentJSON.dictionary(from: text) else { return nil }
 
         var raw: [[String: Any]] = []
         if let array = root["questions"] as? [[String: Any]] {
@@ -820,9 +810,10 @@ struct SimilarQuestionsView: View {
         var result: [GeneratedQuestion] = []
         for item in raw {
             let question = (item["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if question.isEmpty { continue }
             let answer = (item["answer"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let explanation = (item["explanation"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            // 业务校验：题干和答案缺一不可，空答案变式题不入库
+            guard !question.isEmpty, !answer.isEmpty else { continue }
             result.append(GeneratedQuestion(question: question, answer: answer, explanation: explanation, verified: false))
         }
 
@@ -830,9 +821,7 @@ struct SimilarQuestionsView: View {
     }
 
     private static func parseAnswer(from text: String) -> String? {
-        guard let jsonText = extractJSONObject(from: text),
-              let data = jsonText.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        guard let root = AgentJSON.dictionary(from: text),
               let answer = root["answer"] as? String else {
             return nil
         }

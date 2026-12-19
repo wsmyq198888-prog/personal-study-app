@@ -1040,6 +1040,15 @@ private struct AIRecommendationDraft: Decodable {
     let topic: String
     let keywords: [String]
     let reason: String
+
+    private enum CodingKeys: String, CodingKey { case topic, keywords, reason }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        topic = (try? c.decode(String.self, forKey: .topic)) ?? ""
+        keywords = (try? c.decode(FlexStringArray.self, forKey: .keywords))?.values ?? []
+        reason = (try? c.decode(String.self, forKey: .reason)) ?? ""
+    }
 }
 
 private enum RecommendationParseError: LocalizedError {
@@ -1057,23 +1066,16 @@ private enum RecommendationParseError: LocalizedError {
 }
 
 private func parseRecommendationDrafts(_ text: String) throws -> [AIRecommendationDraft] {
-    guard let start = text.firstIndex(of: "["),
-          let end = text.lastIndex(of: "]"),
-          start <= end else {
+    // 统一走 AgentJSON 健壮解析（剥代码块/配平提取/尾逗号修复）
+    guard let drafts = AgentJSON.decodeArray([AIRecommendationDraft].self, from: text) else {
         throw RecommendationParseError.invalidJSON
     }
-
-    let json = String(text[start...end])
-
-    guard let data = json.data(using: .utf8) else {
-        throw RecommendationParseError.invalidJSON
+    // 业务校验：主题为空的推荐丢弃；全空视为无可用推荐
+    let valid = drafts.filter { AgentJSON.isNonEmpty($0.topic) }
+    guard !valid.isEmpty else {
+        throw RecommendationParseError.empty
     }
-
-    do {
-        return try JSONDecoder().decode([AIRecommendationDraft].self, from: data)
-    } catch {
-        throw RecommendationParseError.invalidJSON
-    }
+    return valid
 }
 
 private func encodeStringArray(_ values: [String]) -> String {

@@ -1241,22 +1241,12 @@ struct ExamSplitView: View {
         pageIndex: Int,
         defaultSubject: Subject
     ) -> [SplitItem] {
-        guard
-            let firstBrace = rawText.firstIndex(of: "{"),
-            let lastBrace = rawText.lastIndex(of: "}"),
-            firstBrace <= lastBrace
-        else {
-            return []
-        }
-
-        let jsonString = String(rawText[firstBrace...lastBrace])
-
-        guard
-            let data = jsonString.data(using: .utf8),
-            let object = try? JSONSerialization.jsonObject(with: data),
-            let dictionary = object as? [String: Any],
-            let questions = dictionary["questions"] as? [[String: Any]]
-        else {
+        // 统一走 AgentJSON 健壮解析（剥代码块/配平提取/尾逗号修复）
+        guard let dictionary = AgentJSON.dictionary(from: rawText),
+              let questions = dictionary["questions"] as? [[String: Any]] else {
+            DiagnosticLog.record(database: database, taskId: "exam-split-\(pageIndex)",
+                                 stage: "切题解析失败", errorType: "parseFailed",
+                                 snippet: rawText)
             return []
         }
 
@@ -1274,7 +1264,8 @@ struct ExamSplitView: View {
                 number = "\(index + 1)"
             }
 
-            let text = (question["text"] as? String) ?? ""
+            let text = ((question["text"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let x = asCGFloat(question["x"], fallback: 0.05)
             let y = asCGFloat(question["y"], fallback: 0.10)
             let width = asCGFloat(question["w"], fallback: 0.90)
@@ -1539,7 +1530,9 @@ struct ExamSplitView: View {
         var savedPageRefs: [Int: SavedPageRef] = [:]
         var successCount = 0
         var failureCount = 0
+        var duplicateCount = 0
         var errors: [String] = []
+        let saveStartedAt = Date()
 
         for (offset, pageIndexValue) in pageIndices.enumerated() {
             let pageItems = selectedItems.filter { $0.pageIndex == pageIndexValue }
@@ -1622,6 +1615,13 @@ struct ExamSplitView: View {
                 continue
             }
 
+            // 内容哈希去重：同科同题干已在错题本则跳过，防重复入库
+            if ContentFingerprint.duplicateMistakeExists(
+                database: database, subjectRaw: item.subject.rawValue, questionText: item.text) {
+                duplicateCount += 1
+                continue
+            }
+
             do {
                 let mistakeImagePath = try ImageStore.save(image: croppedImage)
 
@@ -1673,6 +1673,12 @@ struct ExamSplitView: View {
         saveProgressText = ""
 
         var message = "存入 \(successCount) 题，整页图已存入资料库可回看。"
+        if duplicateCount > 0 {
+            message += " 跳过重复题 \(duplicateCount) 道（错题本里已有相同题干）。"
+        }
+        DiagnosticLog.record(database: database, stage: "切题批量保存",
+                             startedAt: saveStartedAt,
+                             message: "存入 \(successCount)，重复跳过 \(duplicateCount)，失败 \(failureCount)")
         if failureCount > 0 {
             message += " 失败 \(failureCount) 题。"
             if let firstError = errors.first {

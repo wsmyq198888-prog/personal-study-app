@@ -259,7 +259,7 @@ struct AgentMistakeIntakeView: View {
 
     private func cancelAnalysis() {
         if let job = currentJob {
-            center.cancelJob(job.id)
+            center.cancelJob(job.id, database: database)
         }
         dismiss()
     }
@@ -405,9 +405,9 @@ struct AgentStatusCard: View {
             if job.isRunning && !job.isFailed {
                 Button {
                     if job.kind.hasPrefix("bank") {
-                        bankCenter.cancelJob(job.id)
+                        bankCenter.cancelJob(job.id, database: database)
                     } else {
-                        center.cancelJob(job.id)
+                        center.cancelJob(job.id, database: database)
                     }
                 } label: {
                     Text("取消")

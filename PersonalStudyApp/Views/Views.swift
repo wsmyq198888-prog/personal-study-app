@@ -2,7 +2,9 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @EnvironmentObject private var database: AppDatabase
     @State private var selectedTab = 0
+    @State private var dueBadge = 0
     @State private var librarySubject: Subject? = nil
     @State private var mistakeFilter: MistakeFilter = .all
 
@@ -21,6 +23,7 @@ struct ContentView: View {
             .tabItem {
                 Label("今天", systemImage: "house.fill")
             }
+            .badge(dueBadge)
             .tag(0)
 
             AskAIView()
@@ -43,6 +46,10 @@ struct ContentView: View {
         }
         .tint(AppTheme.accent(colorScheme))
         .sensoryFeedback(.selection, trigger: selectedTab)
+        .onAppear { dueBadge = database.todayStats().dueCount }
+        .onChange(of: database.dataVersion) { _, _ in
+            dueBadge = database.todayStats().dueCount
+        }
     }
 }
 
@@ -66,6 +73,7 @@ struct TodayView: View {
     @State private var hasSavedSession = false
     @State private var cardCount = 0
     @State private var weakPoints: [KnowledgePointStat] = []
+    @State private var overdue = OverdueSummary()
     @State private var goalSummaryText = "设定目标生成每日会话"
     @State private var examSummaryText = "倒排考前复习清单"
 
@@ -99,6 +107,52 @@ struct TodayView: View {
 
                         AgentBriefingCard()
                         AgentStatusCard()
+
+                        if overdue.overdue > 0 {
+                            GlassCard(radius: 18, padding: 14, level: .regular) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("有 \(overdue.overdue) 道复习已逾期")
+                                            .font(.headline)
+                                        Text("加上今天到期的共 \(overdue.overdue + overdue.dueToday) 道。先清逾期，再学新的。")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("\(overdue.overdue)")
+                                        .font(.title3.weight(.bold))
+                                        .foregroundStyle(.orange)
+                                        .monospacedDigit()
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+
+                        if BackupReminder.needsReminder(hasData: stats.materialTotal + stats.mistakeTotal + cardCount > 0) {
+                            NavigationLink {
+                                SettingsView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "externaldrive.badge.exclamationmark")
+                                            .foregroundStyle(.orange)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("该备份了")
+                                                .font(.headline).foregroundStyle(.primary)
+                                            Text(BackupReminder.reminderText)
+                                                .font(.caption).foregroundStyle(.secondary)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
                         NavigationLink {
                             AgentBankView()
                         } label: {
@@ -138,6 +192,12 @@ struct TodayView: View {
                                     Text("道待复习")
                                         .font(.title3.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                }
+
+                                if overdue.overdue > 0 {
+                                    Text("其中 \(overdue.overdue) 道已逾期，今天到期 \(overdue.dueToday) 道")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.orange)
                                 }
 
                                 Text("今日已复习 \(stats.reviewedTodayCount) 道 · 连续复习 \(streak) 天")
@@ -483,6 +543,7 @@ struct TodayView: View {
 
     private func reload() {
         stats = database.todayStats()
+        overdue = CatchUpService.overdueSummary(database: database)
         materialCounts = database.subjectMaterialCounts()
         mistakeCounts = database.subjectMistakeCounts()
         dueBySubject = database.dueCountsBySubject()

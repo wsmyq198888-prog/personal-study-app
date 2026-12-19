@@ -22,6 +22,10 @@ struct AgentBriefingCard: View {
         database.todayStats().dueCount
     }
 
+    private var overdueSummary: OverdueSummary {
+        CatchUpService.overdueSummary(database: database)
+    }
+
     private var weakestPoint: KnowledgePointStat? {
         database.knowledgePointStats(subject: nil)
             .max(by: { $0.weaknessScore < $1.weaknessScore })
@@ -56,10 +60,15 @@ struct AgentBriefingCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     bullet(
                         icon: "clock.arrow.circlepath",
-                        text: dueCount > 0
-                            ? "今天有 \(dueCount) 道复习到期。"
-                            : "今天没有到期复习，状态不错。"
+                        text: overdueSummary.briefingText,
+                        warn: overdueSummary.overdue > 0
                     )
+                    if overdueSummary.cardsDue > 0 {
+                        bullet(
+                            icon: "rectangle.stack.fill",
+                            text: "还有 \(overdueSummary.cardsDue) 张知识卡到期，一起翻一遍。"
+                        )
+                    }
 
                     if let w = weakestPoint {
                         bullet(

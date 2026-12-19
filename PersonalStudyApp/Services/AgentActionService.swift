@@ -162,7 +162,15 @@ enum AgentActionService {
             throw PlanError.emptyResponse
         }
 
-        return parsePlan(buffer)
+        let startedAt = Date()
+        let result = parsePlan(buffer)
+        if result.1.isEmpty && AgentJSON.dictionary(from: buffer) == nil {
+            DiagnosticLog.record(database: database, taskId: "agent-action-plan",
+                                 stage: "对话动作解析失败", startedAt: startedAt,
+                                 model: config.model, errorType: "parseFailed",
+                                 snippet: buffer)
+        }
+        return result
     }
 
     private static func buildOverview(database: AppDatabase) -> String {
@@ -208,18 +216,11 @@ enum AgentActionService {
         var detail: String?
     }
 
-    private static func extractJSON(_ text: String) -> String? {
-        guard let start = text.firstIndex(of: "{"),
-              let end = text.lastIndex(of: "}"),
-              start <= end else { return nil }
-        return String(text[start...end])
-    }
-
     private static func parsePlan(_ buffer: String) -> (String, [AgentPlannedAction]) {
-        let jsonText = extractJSON(buffer) ?? buffer
-        guard let data = jsonText.data(using: .utf8),
-              let raw = try? JSONDecoder().decode(RawPlan.self, from: data) else {
-            return (buffer.trimmingCharacters(in: .whitespacesAndNewlines), [])
+        // 统一走 AgentJSON 健壮解析（剥代码块/配平提取/尾逗号修复）
+        guard let raw = AgentJSON.decode(RawPlan.self, from: buffer) else {
+            let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (text.isEmpty ? "我没读懂这次回复，换个说法再试一次。" : text, [])
         }
 
         var reply = raw.reply ?? ""
@@ -227,8 +228,10 @@ enum AgentActionService {
             "organize_subject", "special_practice", "create_card",
             "exam_plan", "set_daily_limit", "summarize"
         ]
+        let knownSubjects = Set(Subject.allCases.map { $0.rawValue })
         var actions: [AgentPlannedAction] = []
         var unknownCount = 0
+        var invalidCount = 0
 
         for a in raw.actions ?? [] {
             let t = (a.type ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,14 +240,24 @@ enum AgentActionService {
                 unknownCount += 1
                 continue
             }
+            // 业务校验：科目必须是六科之一或留空；建卡必须有标题/正面/背面
+            var subject = (a.subject ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !subject.isEmpty && !knownSubjects.contains(subject) {
+                subject = ""
+            }
+            if t == "create_card" && (!AgentJSON.isNonEmpty(a.title)
+                || !AgentJSON.isNonEmpty(a.front) || !AgentJSON.isNonEmpty(a.back)) {
+                invalidCount += 1
+                continue
+            }
             actions.append(AgentPlannedAction(
                 type: t,
-                subject: a.subject ?? "",
+                subject: subject,
                 title: a.title ?? "",
                 front: a.front ?? "",
                 back: a.back ?? "",
-                days: a.days ?? 7,
-                count: a.count ?? 10,
+                days: min(365, max(0, a.days ?? 7)),
+                count: min(50, max(1, a.count ?? 10)),
                 detail: a.detail ?? ""
             ))
         }
@@ -253,8 +266,15 @@ enum AgentActionService {
             if !reply.isEmpty { reply += "\n" }
             reply += "（有 \(unknownCount) 个动作我还不会，先跳过了。）"
         }
+        if invalidCount > 0 {
+            if !reply.isEmpty { reply += "\n" }
+            reply += "（有 \(invalidCount) 个动作信息不全，先跳过了，补全后再试。）"
+        }
         if reply.isEmpty && !actions.isEmpty {
             reply = "我准备做这些事，确认一下？"
+        }
+        if reply.isEmpty {
+            reply = "我没读懂这次回复，换个说法再试一次。"
         }
         return (reply, actions)
     }

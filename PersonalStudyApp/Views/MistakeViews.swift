@@ -71,6 +71,7 @@ struct MistakeEditorView: View {
     @State private var agentIntakeMistakeId: String?
     @State private var showAlert = false
     @State private var alertMessage = ""
+    @State private var showDuplicateConfirm = false
 
     private let gradeOptions: [String] = ["", "高一上", "高一下", "高二上", "高二下", "高三上", "高三下"]
 
@@ -139,6 +140,16 @@ struct MistakeEditorView: View {
                 Button("好", role: .cancel) { }
             } message: {
                 Text(alertMessage)
+            }
+            .confirmationDialog("疑似重复错题", isPresented: $showDuplicateConfirm,
+                                titleVisibility: .visible) {
+                Button("仍要保存") { save(allowDuplicate: true) }
+                Button("取消", role: .cancel) {
+                    DiagnosticLog.record(database: database, stage: "错题录入取消重复",
+                                         message: "同科已有相同题干，用户取消")
+                }
+            } message: {
+                Text("错题本里已经有一道同科、题干相同的题。重复保存会重复分析扣费，确定还要再存一份吗？")
             }
             .onAppear {
                 loadStoredImageIfNeeded()
@@ -420,9 +431,14 @@ struct MistakeEditorView: View {
 
     private func runOCR(for image: UIImage, overwrite: Bool) {
         isOCRing = true
+        let ocrStartedAt = Date()
         Task { @MainActor in
             let recognized = await OCRService.recognize(image: image)
             isOCRing = false
+            DiagnosticLog.record(database: database, stage: "错题OCR",
+                                 startedAt: ocrStartedAt,
+                                 message: recognized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? "未识别出文字" : "识别出 \(recognized.count) 字")
             let text = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             lastOCRText = text
@@ -436,13 +452,23 @@ struct MistakeEditorView: View {
 
     // MARK: - Saving
 
-    private func save() {
+    private func save(allowDuplicate: Bool = false) {
         guard !isSaving else { return }
 
         let trimmedQuestion = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuestion.isEmpty && currentImage == nil {
             alertMessage = "请填写题目文字或添加题目图片"
             showAlert = true
+            return
+        }
+
+        // 内容哈希去重：新建错题与已有同科同题干先提示，防重复入库与重复分析扣费
+        if existing == nil && !allowDuplicate
+            && ContentFingerprint.duplicateMistakeExists(
+                database: database, subjectRaw: subject.rawValue, questionText: trimmedQuestion) {
+            DiagnosticLog.record(database: database, stage: "错题录入疑似重复",
+                                 message: "同科已有相同题干，等待用户确认")
+            showDuplicateConfirm = true
             return
         }
 
@@ -506,6 +532,9 @@ struct MistakeEditorView: View {
             }
 
             database.bumpDataVersion()
+            DiagnosticLog.record(database: database, taskId: "mistake-\(mistake.id)",
+                                 stage: existing == nil ? "错题录入完成" : "错题编辑完成",
+                                 message: "\(mistake.subjectRaw)错题已保存")
             onSaved()
             if existing == nil && UserDefaults.standard.agentEnabled {
                 // Agent 主动询问：当时怎么想的/卡在哪，提取手写过程后自动分析

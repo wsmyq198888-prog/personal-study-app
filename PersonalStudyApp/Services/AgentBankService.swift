@@ -23,11 +23,14 @@ final class AgentBankCenter: ObservableObject {
     private init() {}
 
     func enqueueBuildAll(database: AppDatabase) {
+        if jobs.contains(where: { $0.kind == "bank" && $0.isRunning }) { return }
         let jobId = UUID().uuidString
+        TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                              status: "pending", resultText: "", userNote: "")
         let job = AgentJob(
             id: jobId,
             kind: "bank",
-            targetId: jobId,
+            targetId: "all",
             title: "建题库+知识库",
             statusText: "准备中…",
             isRunning: true,
@@ -53,6 +56,8 @@ final class AgentBankCenter: ObservableObject {
         jobs.insert(AgentJob(id: jobId, kind: "bank-material", targetId: materialId,
                              title: "进题库+知识库", statusText: "排队中…",
                              isRunning: true, isFailed: false), at: 0)
+        TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                              status: "pending", resultText: "", userNote: "")
         cancelledJobs.remove(jobId)
         let task = Task { [weak self, weak database] in
             guard let self, let database else { return }
@@ -83,6 +88,11 @@ final class AgentBankCenter: ObservableObject {
 
     private func runBuildMaterial(jobId: String, database: AppDatabase, materialId: String) async {
         defer { tasks[jobId] = nil; cancelledJobs.remove(jobId) }
+        let startedAt = Date()
+        TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                              status: "running", resultText: "", userNote: "", attemptDelta: 1)
+        DiagnosticLog.record(database: database, taskId: "bank-material-\(materialId)",
+                             stage: "建库开始", model: AIConfig.load().model)
         do {
             try checkCancelled(jobId)
             let config = AIConfig.load()
@@ -90,6 +100,11 @@ final class AgentBankCenter: ObservableObject {
                 let msg = "还没配置 AI 密钥，资料已保存，配置后点重试就能进题库+知识库"
                 updateJob(id: jobId, statusText: msg, isRunning: false, isFailed: true)
                 lastMessage = msg
+                TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                                      status: "failed", resultText: msg, userNote: "")
+                DiagnosticLog.record(database: database, taskId: "bank-material-\(materialId)",
+                                     stage: "建库失败", startedAt: startedAt,
+                                     errorType: "notConfigured", message: msg)
                 return
             }
             let fetched: Material? = try database.agentRead { db in try Material.fetchOne(db, key: materialId) }
@@ -105,18 +120,35 @@ final class AgentBankCenter: ObservableObject {
             database.bumpDataVersion()
             updateJob(id: jobId, statusText: "完成：题库 +\(result.questions) 道，知识库 +\(result.knowledge) 条", isRunning: false, isFailed: false)
             lastMessage = "《\(material.title)》已进库：题库新增 \(result.questions) 道，知识库新增 \(result.knowledge) 条，详解补了 \(explained) 道。"
+            TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                                  status: "done", resultText: lastMessage, userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(materialId)",
+                                 stage: "建库完成", startedAt: startedAt,
+                                 model: config.model, message: lastMessage)
         } catch is CancellationError {
             updateJob(id: jobId, statusText: "已取消", isRunning: false, isFailed: false)
+            TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                                  status: "skipped", resultText: "已取消", userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(materialId)",
+                                 stage: "建库取消", startedAt: startedAt)
         } catch {
             let msg = chineseErrorMessage(error)
             updateJob(id: jobId, statusText: "失败：\(msg)，可点重试", isRunning: false, isFailed: true)
             lastMessage = "进题库+知识库失败：\(msg)"
+            TaskQueueStore.upsert(database: database, kind: "bank-material", targetId: materialId,
+                                  status: "failed", resultText: msg, userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(materialId)",
+                                 stage: "建库失败", startedAt: startedAt, error: error)
         }
     }
 
-    func cancelJob(_ id: String) {
+    func cancelJob(_ id: String, database: AppDatabase? = nil) {
         cancelledJobs.insert(id)
         tasks[id]?.cancel()
+        if let database, let job = jobs.first(where: { $0.id == id }) {
+            TaskQueueStore.upsert(database: database, kind: job.kind, targetId: job.targetId,
+                                  status: "skipped", resultText: "已取消", userNote: "")
+        }
         updateJob(id: id, statusText: "正在取消…", isRunning: true, isFailed: false)
         lastMessage = "正在取消…"
     }
@@ -146,6 +178,11 @@ final class AgentBankCenter: ObservableObject {
             tasks[jobId] = nil
             cancelledJobs.remove(jobId)
         }
+        let startedAt = Date()
+        TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                              status: "running", resultText: "", userNote: "", attemptDelta: 1)
+        DiagnosticLog.record(database: database, taskId: "bank-all",
+                             stage: "全量建库开始", model: AIConfig.load().model)
 
         var addedQuestions = 0
         var addedKnowledge = 0
@@ -185,6 +222,11 @@ final class AgentBankCenter: ObservableObject {
             if needsAI && !config.isConfigured {
                 updateJob(id: jobId, statusText: "失败：未配置 AI Key", isRunning: false, isFailed: true)
                 lastMessage = "建库未完成：未配置 AI Key。已完成错题入库 \(addedQuestions) 道。请先在设置中配置 AI Key。"
+                TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                                      status: "failed", resultText: lastMessage, userNote: "")
+                DiagnosticLog.record(database: database, taskId: "bank-all",
+                                     stage: "全量建库失败", startedAt: startedAt,
+                                     errorType: "notConfigured", message: lastMessage)
                 return
             }
 
@@ -214,6 +256,9 @@ final class AgentBankCenter: ObservableObject {
                     } catch {
                         failedMaterials += 1
                         lastMessage = "资料《\(material.title)》处理失败，已跳过：\(chineseErrorMessage(error))"
+                        DiagnosticLog.record(database: database, taskId: "bank-material-\(material.id)",
+                                             stage: "建库单份失败", error: error,
+                                             message: lastMessage)
                     }
                 }
             }
@@ -234,12 +279,26 @@ final class AgentBankCenter: ObservableObject {
             dataRevision += 1
             database.bumpDataVersion()
             lastMessage = "完成：新增题库 \(addedQuestions) 道，知识库 \(addedKnowledge) 条，AI 详解 \(explained) 道，失败资料 \(failedMaterials) 份。"
+            TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                                  status: failedMaterials > 0 ? "failed" : "done",
+                                  resultText: lastMessage, userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-all",
+                                 stage: "全量建库完成", startedAt: startedAt,
+                                 model: config.model, message: lastMessage)
         } catch is CancellationError {
             updateJob(id: jobId, statusText: "已取消", isRunning: false, isFailed: false)
             lastMessage = "已取消建题库+知识库。"
+            TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                                  status: "skipped", resultText: lastMessage, userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-all",
+                                 stage: "全量建库取消", startedAt: startedAt)
         } catch {
             updateJob(id: jobId, statusText: "失败：\(chineseErrorMessage(error))", isRunning: false, isFailed: true)
             lastMessage = "建题库+知识库失败：\(chineseErrorMessage(error))"
+            TaskQueueStore.upsert(database: database, kind: "bank", targetId: "all",
+                                  status: "failed", resultText: lastMessage, userNote: "")
+            DiagnosticLog.record(database: database, taskId: "bank-all",
+                                 stage: "全量建库失败", startedAt: startedAt, error: error)
         }
     }
 
@@ -406,7 +465,19 @@ final class AgentBankCenter: ObservableObject {
                 database: database, maxTokens: 4096, requestTimeout: 120, forceStrongModel: false)
             payload = AgentJSON.decode(ExtractedBankPayload.self, from: try await collect(retryStream))
         }
-        guard let payload else { throw AgentError.parseFailed }
+        guard let payload else {
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(material.id)",
+                                 stage: "题库提取解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: raw)
+            throw AgentError.parseFailed
+        }
+        // 业务校验：题与知识全空视为提取失败可重试，不静默当成功
+        if (payload.questions ?? []).isEmpty && (payload.knowledge ?? []).isEmpty {
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(material.id)",
+                                 stage: "题库提取校验失败", model: config.model,
+                                 errorType: "emptyPayload", snippet: raw)
+            throw AgentError.parseFailed
+        }
 
         let validPageIndexes = Set(pages.map { $0.pageIndex })
         var pageByIndex: [Int: MaterialPage] = [:]
@@ -584,7 +655,11 @@ final class AgentBankCenter: ObservableObject {
                 )
 
                 let raw = try await collect(stream)
-                guard let payload = AgentJSON.decode(ExplainPayload.self, from: raw) else {
+                guard let payload = AgentJSON.decode(ExplainPayload.self, from: raw),
+                      AgentJSON.isNonEmpty(payload.explanation) || AgentJSON.isNonEmpty(payload.correctAnswer) else {
+                    DiagnosticLog.record(database: database, taskId: "bank-explain-\(question.id)",
+                                         stage: "题库详解解析失败", model: config.model,
+                                         errorType: "parseFailed", snippet: raw)
                     continue
                 }
 
@@ -658,13 +733,6 @@ final class AgentBankCenter: ObservableObject {
         return string
     }
 
-    private func extractJSONObject(_ text: String) -> String {
-        guard let start = text.firstIndex(of: "{"),
-              let end = text.lastIndex(of: "}") else {
-            return text
-        }
-        return String(text[start...end])
-    }
 }
 
 private struct ExtractedBankPayload: Decodable {

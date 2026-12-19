@@ -365,6 +365,8 @@ struct DailyReviewView: View {
     }
 
     private func finishSession() {
+        DiagnosticLog.record(database: database, stage: "每日复习完成",
+                             message: "本轮 \(queue.count) 道，独立做对 \(correctCount)，提示后 \(hintedCount)，做错 \(wrongCount)")
         phase = .summary
         remainingDue = database.dueMistakes().count
         tomorrowDueCount = database.tomorrowDueCount()

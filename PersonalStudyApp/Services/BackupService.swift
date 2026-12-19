@@ -191,6 +191,66 @@ enum BackupService {
         return try encoder.encode(backup)
     }
 
+    struct IntegritySummary {
+        var isValid: Bool
+        var message: String
+        var materialCount: Int = 0
+        var mistakeCount: Int = 0
+        var cardCount: Int = 0
+        var imageCount: Int = 0
+        var missingImageCount: Int = 0
+    }
+
+    /// 备份完整性校验：格式/版本/引用关系/图片齐全度。只校验不写入。
+    static func integritySummary(_ data: Data) -> IntegritySummary {
+        guard data.count <= 300 * 1024 * 1024 else {
+            return IntegritySummary(isValid: false, message: "备份文件过大（超过 300MB），不能导入。")
+        }
+        let peekDecoder = JSONDecoder()
+        guard let peek = try? peekDecoder.decode(Peek.self, from: data) else {
+            return IntegritySummary(isValid: false, message: "备份文件无法识别或已损坏，不能导入。")
+        }
+        guard peek.format == "personal-study-backup" else {
+            return IntegritySummary(isValid: true,
+                                    message: "这是旧版备份格式，可以导入（图片与数据按旧版规则恢复）。")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let backup = try? decoder.decode(BackupV2.self, from: data) else {
+            return IntegritySummary(isValid: false, message: "备份文件无法识别或已损坏，不能导入。")
+        }
+        guard backup.version == 2 else {
+            return IntegritySummary(isValid: false, message: "不支持的备份版本（v\(backup.version)），不能导入。")
+        }
+        let materialIDs = Set(backup.materials.map { $0.id })
+        let brokenPages = backup.materialPages.filter { !materialIDs.contains($0.materialId) }.count
+        let mistakeIDs = Set(backup.mistakes.map { $0.id })
+        let brokenLogs = backup.reviewLogs.filter { !mistakeIDs.contains($0.mistakeId) }.count
+        var referenced = Set<String>()
+        for page in backup.materialPages where !page.imagePath.isEmpty { referenced.insert(page.imagePath) }
+        for mistake in backup.mistakes {
+            if !mistake.imagePath.isEmpty { referenced.insert(mistake.imagePath) }
+            if !mistake.cleanImagePath.isEmpty { referenced.insert(mistake.cleanImagePath) }
+        }
+        let missing = referenced.filter { backup.images[$0] == nil && backup.images[($0 as NSString).lastPathComponent] == nil }.count
+        var summary = IntegritySummary(
+            isValid: brokenPages == 0 && brokenLogs == 0,
+            message: "",
+            materialCount: backup.materials.count,
+            mistakeCount: backup.mistakes.count,
+            cardCount: backup.knowledgeCards.count,
+            imageCount: backup.images.count,
+            missingImageCount: missing)
+        var parts = ["资料 \(summary.materialCount) 份", "错题 \(summary.mistakeCount) 道",
+                     "知识卡 \(summary.cardCount) 张", "图片 \(summary.imageCount) 张"]
+        if missing > 0 { parts.append("缺失图片 \(missing) 张（导入后这些图会是空的）") }
+        if brokenPages > 0 || brokenLogs > 0 {
+            parts.append("引用损坏 \(brokenPages + brokenLogs) 处，不能导入")
+        }
+        summary.message = parts.joined(separator: "，") + "。"
+        return summary
+    }
+
     static func importData(_ data: Data, database: AppDatabase) throws {
         // 审计修复：导入大小上限，防止超大/恶意备份耗尽内存
         guard data.count <= 300 * 1024 * 1024 else {
@@ -518,6 +578,8 @@ enum BackupService {
             try CheckIn.deleteAll(db)
             // 向量是派生数据不进备份：导入后清空，后台按新数据重建
             try db.execute(sql: "DELETE FROM embedding_chunks")
+            // 任务队列指向旧数据：导入后清空，防止打开 App 时对不存在的资料/错题误续跑
+            try db.execute(sql: "DELETE FROM agent_tasks")
             try Mistake.deleteAll(db)
             try MaterialPage.deleteAll(db)
             try Material.deleteAll(db)

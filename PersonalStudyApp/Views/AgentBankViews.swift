@@ -259,7 +259,7 @@ struct AgentBankView: View {
 
                     if job.isRunning {
                         Button("取消") {
-                            bankCenter.cancelJob(job.id)
+                            bankCenter.cancelJob(job.id, database: database)
                         }
                         .font(.caption)
                         .buttonStyle(.borderless)

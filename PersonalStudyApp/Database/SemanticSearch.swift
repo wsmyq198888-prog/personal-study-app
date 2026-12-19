@@ -72,10 +72,19 @@ enum SemanticSearchService {
                 }
             }
         } catch {
+            DiagnosticLog.record(database: database, taskId: "semantic-expansion",
+                                 stage: "检索扩展失败已降级关键词", model: effective.model,
+                                 error: error)
             return [trimmed]
         }
 
-        return parseTerms(buffer, fallback: trimmed)
+        let terms = parseTerms(buffer, fallback: trimmed)
+        if terms == [trimmed] && !buffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            DiagnosticLog.record(database: database, taskId: "semantic-expansion",
+                                 stage: "检索扩展解析失败已降级关键词", model: effective.model,
+                                 errorType: "parseFailed", snippet: buffer)
+        }
+        return terms
     }
 
     private static func parseTerms(_ raw: String, fallback: String) -> [String] {
@@ -85,14 +94,13 @@ enum SemanticSearchService {
             .replacingOccurrences(of: "```", with: "")
 
         var parsed: [String] = []
-        if let start = cleaned.firstIndex(of: "["),
+        // 统一走 AgentJSON 健壮解析；失败再走分隔符兜底拆分
+        if let array = AgentJSON.decodeArray([String].self, from: cleaned) {
+            parsed = array
+        } else if let start = cleaned.firstIndex(of: "["),
            let end = cleaned.lastIndex(of: "]"),
            start < end {
-            let jsonText = String(cleaned[start...end])
-            if let data = jsonText.data(using: .utf8),
-               let array = try? JSONDecoder().decode([String].self, from: data) {
-                parsed = array
-            } else {
+            do {
                 let afterStart = cleaned.index(after: start)
                 if afterStart <= end {
                     let inner = String(cleaned[afterStart..<end])

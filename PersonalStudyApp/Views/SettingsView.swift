@@ -51,6 +51,8 @@ struct SettingsView: View {
     @State private var pendingImportURL: URL?
     @State private var showingImportConfirmation = false
 
+    @State private var importIntegrityText = ""
+    @State private var exportIntegrityText = ""
     @State private var showingResultAlert = false
     @State private var resultAlertTitle = ""
     @State private var resultAlertMessage = ""
@@ -126,6 +128,16 @@ struct SettingsView: View {
                 }
 
                 Section("备份与恢复") {
+                    if BackupReminder.needsReminder(hasData: counts.materials + counts.mistakes + counts.cards > 0) {
+                        Label(BackupReminder.reminderText, systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    LabeledContent("上次备份") {
+                        Text(BackupReminder.lastBackupText)
+                            .foregroundStyle(.secondary)
+                    }
                     Button {
                         exportBackup()
                     } label: {
@@ -140,7 +152,29 @@ struct SettingsView: View {
                     }
                     .tint(AppTheme.accent(colorScheme))
 
-                    Text("备份包含全部学习数据、图片和 AI 问答缓存，不含 AI 密钥；文件请妥善保管，不要发给他人。覆盖安装或重装前先导出，装好后导入恢复；也兼容旧版备份。")
+                    Text("备份包含全部学习数据、图片和 AI 问答缓存，不含 AI 密钥；文件请妥善保管，不要发给他人。覆盖安装或重装前先导出，装好后导入恢复；也兼容旧版备份。导出和导入前都会做完整性校验并提示结果。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    NavigationLink {
+                        ReSignGuideView()
+                    } label: {
+                        Label("重签防丢指引（覆盖安装勿删 App）", systemImage: "shield.lefthalf.filled")
+                    }
+                }
+
+                Section("稳定性与诊断") {
+                    NavigationLink {
+                        DiagnosticLogView()
+                    } label: {
+                        Label("诊断日志（查看/导出/清空）", systemImage: "stethoscope")
+                    }
+                    NavigationLink {
+                        FormulaTestView()
+                    } label: {
+                        Label("公式测试用例", systemImage: "function")
+                    }
+                    Text("任务中断后打开 App 会自动续跑；重复导入会提示；公式显示不了会降级为可读原文，不空白。出问题先导出诊断日志。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -486,7 +520,14 @@ struct SettingsView: View {
 
             switch result {
             case .success:
-                break
+                BackupReminder.markBackedUp()
+                DiagnosticLog.record(database: database, stage: "导出备份",
+                                     message: "备份已保存")
+                refreshCounts()
+                if !exportIntegrityText.isEmpty {
+                    showAlert(title: "备份完整性提示", message: exportIntegrityText)
+                    exportIntegrityText = ""
+                }
             case .failure(let error):
                 if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
                     return
@@ -501,13 +542,26 @@ struct SettingsView: View {
             switch result {
             case .success(let url):
                 pendingImportURL = url
+                let didAccess = url.startAccessingSecurityScopedResource()
+                defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    let integrity = BackupService.integritySummary(data)
+                    importIntegrityText = integrity.message
+                    DiagnosticLog.record(database: database, stage: "导入备份完整性校验",
+                                         message: integrity.message,
+                                         errorType: integrity.isValid ? "" : "integrityFailed")
+                } else {
+                    importIntegrityText = "备份文件读取失败，导入可能不成功。"
+                }
                 showingImportConfirmation = true
             case .failure(let error):
                 showAlert(title: "操作失败", message: chineseErrorMessage(error))
             }
         }
         .confirmationDialog(
-            "导入会覆盖当前全部数据，确定吗？",
+            importIntegrityText.isEmpty
+                ? "导入会覆盖当前全部数据，确定吗？"
+                : "导入会覆盖当前全部数据，确定吗？\n完整性校验：\(importIntegrityText)",
             isPresented: $showingImportConfirmation,
             titleVisibility: .visible
         ) {
@@ -662,9 +716,17 @@ struct SettingsView: View {
     private func exportBackup() {
         do {
             let data = try BackupService.exportData(database: database)
+            let integrity = BackupService.integritySummary(data)
+            DiagnosticLog.record(database: database, stage: "导出备份完整性校验",
+                                 message: integrity.message,
+                                 errorType: integrity.isValid ? "" : "integrityFailed")
+            exportIntegrityText = (!integrity.isValid || integrity.missingImageCount > 0)
+                ? integrity.message + "缺失图片多为原图已被删，文字数据不受影响。"
+                : ""
             exportDocument = BackupDocument(data: data)
             showingExporter = true
         } catch {
+            DiagnosticLog.record(database: database, stage: "导出备份失败", error: error)
             showAlert(title: "操作失败", message: chineseErrorMessage(error))
         }
     }
@@ -684,9 +746,12 @@ struct SettingsView: View {
         do {
             let data = try Data(contentsOf: url)
             try BackupService.importData(data, database: database)
+            BackupReminder.markBackedUp()
+            DiagnosticLog.record(database: database, stage: "导入备份", message: "备份已导入")
             refreshCounts()
-            showAlert(title: "操作成功", message: "备份已导入。")
+            showAlert(title: "操作成功", message: "备份已导入。检查资料与错题数量无误后，再继续使用。")
         } catch {
+            DiagnosticLog.record(database: database, stage: "导入备份失败", error: error)
             showAlert(title: "操作失败", message: chineseErrorMessage(error))
         }
     }

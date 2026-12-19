@@ -7,16 +7,24 @@ extension Notification.Name {
 @main
 struct PersonalStudyApp: App {
     @StateObject private var database = AppDatabase()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environmentObject(database)
                 .task {
-                    // 启动时按最新到期数量刷新每日复习提醒文案
-                    ReminderService.refreshIfEnabled(dueCount: database.todayStats().dueCount)
+                    // 打开 App 补算：逾期/到期统计 + 提醒刷新（通知兜底，不依赖推送送达）
+                    _ = CatchUpService.run(database: database)
+                    // 续跑上次被杀进程/锁屏打断的整理/分析/建库任务（幂等，不重复入库扣费）
+                    AgentCenter.shared.resumePendingTasks(database: database)
                     // 端侧语义索引增量对账（后台低优先级，只算新增/改动分块）
                     EmbeddingIndexer.shared.schedule(database: database, delaySeconds: 3)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        _ = CatchUpService.run(database: database)
+                    }
                 }
                 .onChange(of: database.dataVersion) { _, _ in
                     // 新入库/编辑后防抖重算受影响分块，不卡 UI
