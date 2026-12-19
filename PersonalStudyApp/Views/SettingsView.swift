@@ -135,7 +135,7 @@ struct SettingsView: View {
                             settingsIcon("info.circle.fill", color: .gray)
                             Text("版本")
                             Spacer()
-                            Text("0.1.1")
+                            Text("0.2.0")
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
