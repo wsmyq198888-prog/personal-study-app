@@ -37,24 +37,30 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AuroraBackground()
+                Color(uiColor: .systemGroupedBackground)
                     .ignoresSafeArea()
 
                 Form {
                     Section("数据概览") {
-                        LabeledContent("资料数") {
+                        LabeledContent {
                             Text("\(materials.count)")
                                 .monospacedDigit()
+                        } label: {
+                            settingsLabel("资料数", icon: "books.vertical.fill", color: AppTheme.accent(colorScheme))
                         }
 
-                        LabeledContent("错题数") {
+                        LabeledContent {
                             Text("\(mistakes.count)")
                                 .monospacedDigit()
+                        } label: {
+                            settingsLabel("错题数", icon: "checklist", color: .orange)
                         }
 
-                        LabeledContent("本月 AI 调用") {
+                        LabeledContent {
                             Text("\(currentMonthAICount)")
                                 .monospacedDigit()
+                        } label: {
+                            settingsLabel("本月 AI 调用", icon: "sparkles", color: .purple)
                         }
                     }
 
@@ -62,8 +68,8 @@ struct SettingsView: View {
                         Button {
                             exportBackup()
                         } label: {
-                            HStack {
-                                Image(systemName: "square.and.arrow.up")
+                            HStack(spacing: 12) {
+                                settingsIcon("square.and.arrow.up", color: .green)
                                 Text("导出备份")
                                 Spacer()
                             }
@@ -73,8 +79,8 @@ struct SettingsView: View {
                         Button {
                             isImporting = true
                         } label: {
-                            HStack {
-                                Image(systemName: "square.and.arrow.down")
+                            HStack(spacing: 12) {
+                                settingsIcon("square.and.arrow.down", color: AppTheme.accent(colorScheme))
                                 Text("导入备份")
                                 Spacer()
                             }
@@ -107,7 +113,8 @@ struct SettingsView: View {
                                 showResult(success: false, message: "密钥保存失败。")
                             }
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
+                                settingsIcon("key.fill", color: .orange)
                                 Text("保存密钥")
                                 Spacer()
                                 if keySaved {
@@ -124,10 +131,11 @@ struct SettingsView: View {
                     }
 
                     Section("关于") {
-                        HStack {
+                        HStack(spacing: 12) {
+                            settingsIcon("info.circle.fill", color: .gray)
                             Text("版本")
                             Spacer()
-                            Text("0.1.0")
+                            Text("0.1.1")
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
@@ -180,6 +188,25 @@ struct SettingsView: View {
                     Text(resultMessage)
                 }
             }
+        }
+    }
+
+    // MARK: - 视觉微调（系统设置风图标色块）
+    private func settingsIcon(_ name: String, color: Color) -> some View {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(color.gradient)
+            .frame(width: 29, height: 29)
+            .overlay {
+                Image(systemName: name)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+    }
+
+    private func settingsLabel(_ title: String, icon: String, color: Color) -> some View {
+        HStack(spacing: 12) {
+            settingsIcon(icon, color: color)
+            Text(title)
         }
     }
 
