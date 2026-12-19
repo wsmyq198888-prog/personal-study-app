@@ -290,7 +290,7 @@ enum StandardExplanationService {
         case .emptyResponse:
             return "AI 这次没返回内容，原题和旧解析都还在，点重试再试一次"
 
-        case .budgetExceeded(_, _), .circuitOpen:
+        case .budgetExceeded(_, _), .budgetBlocked(_), .visionUnsupported(_), .circuitOpen:
             return aiError.errorDescription ?? chineseErrorMessage(aiError)
 
         case .invalidBaseURL:

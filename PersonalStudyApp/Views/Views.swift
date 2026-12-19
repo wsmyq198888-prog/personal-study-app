@@ -1038,42 +1038,9 @@ struct MistakesView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        filterChips
-                        reasonChips
-                        masteryChips
-                        trustChips
-                        classifyVariantChips
-                        filterSummaryRow
-                        typeDifficultyChips
-                        sourceDateChips
-                        if !knowledgeOptions.isEmpty {
-                            knowledgeChips
-                        }
+                        mistakeFilterSections
 
-                        if mistakes.isEmpty {
-                            EmptyStateView(
-                                icon: "checklist",
-                                title: isFiltering ? "没有符合条件的错题" : "还没有错题",
-                                message: emptyMessage,
-                                actionTitle: "录入错题",
-                                action: { showEditor = true }
-                            )
-                            .padding(.top, 32)
-                        } else {
-                            ForEach(Array(mistakes.enumerated()), id: \.element.id) { index, mistake in
-                                NavigationLink {
-                                    MistakeDetailView(mistakeId: mistake.id, initialMistake: mistake)
-                                } label: {
-                                    if index == 0 {
-                                        heroMistakeCard(mistake)
-                                    } else {
-                                        compactMistakeCard(mistake)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .staggeredEntrance(index: index)
-                            }
-                        }
+                        mistakeListSection
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
@@ -1083,45 +1050,7 @@ struct MistakesView: View {
             .navigationTitle("错题")
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "搜索题目、章节、标签、知识点")
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    NavigationLink {
-                        KnowledgePointsView()
-                    } label: {
-                        Image(systemName: "target")
-                    }
-                    .accessibilityLabel("知识点与薄弱点")
-
-                    Button {
-                        showExamSplit = true
-                    } label: {
-                        Image(systemName: "doc.text.magnifyingglass")
-                    }
-                    .accessibilityLabel("试卷自动切题")
-
-                    Button {
-                        showSemanticSearch = true
-                    } label: {
-                        Image(systemName: "sparkle.magnifyingglass")
-                    }
-                    .accessibilityLabel("语义检索")
-
-                    Button {
-                        showExport = true
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                    }
-                    .accessibilityLabel("导出 PDF")
-
-                    Button {
-                        showEditor = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                    }
-                    .accessibilityLabel("录入错题")
-                }
-            }
+            .toolbar { mistakesToolbar }
             .sheet(isPresented: $showExamSplit) {
                 ExamSplitView()
             }
@@ -1173,6 +1102,91 @@ struct MistakesView: View {
             .sensoryFeedback(.selection, trigger: filter)
         }
     }
+
+    @ViewBuilder
+    private var mistakeFilterSections: some View {
+        filterChips
+        reasonChips
+        masteryChips
+        trustChips
+        classifyVariantChips
+        filterSummaryRow
+        typeDifficultyChips
+        sourceDateChips
+        if !knowledgeOptions.isEmpty {
+            knowledgeChips
+        }
+    }
+
+    @ViewBuilder
+    private var mistakeListSection: some View {
+        if mistakes.isEmpty {
+            EmptyStateView(
+                icon: "checklist",
+                title: isFiltering ? "没有符合条件的错题" : "还没有错题",
+                message: emptyMessage,
+                actionTitle: "录入错题",
+                action: { showEditor = true }
+            )
+            .padding(.top, 32)
+        } else {
+            ForEach(Array(mistakes.enumerated()), id: \.element.id) { index, mistake in
+                NavigationLink {
+                    MistakeDetailView(mistakeId: mistake.id, initialMistake: mistake)
+                } label: {
+                    if index == 0 {
+                        heroMistakeCard(mistake)
+                    } else {
+                        compactMistakeCard(mistake)
+                    }
+                }
+                .buttonStyle(.plain)
+                .staggeredEntrance(index: index)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var mistakesToolbar: some ToolbarContent {
+
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink {
+                        KnowledgePointsView()
+                    } label: {
+                        Image(systemName: "target")
+                    }
+                    .accessibilityLabel("知识点与薄弱点")
+
+                    Button {
+                        showExamSplit = true
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityLabel("试卷自动切题")
+
+                    Button {
+                        showSemanticSearch = true
+                    } label: {
+                        Image(systemName: "sparkle.magnifyingglass")
+                    }
+                    .accessibilityLabel("语义检索")
+
+                    Button {
+                        showExport = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出 PDF")
+
+                    Button {
+                        showEditor = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                    }
+                    .accessibilityLabel("录入错题")
+                }
+                }
 
     private var isFiltering: Bool {
         filter != .all || reasonFilter != nil || masteryFilter != nil
