@@ -1,44 +1,44 @@
 import SwiftUI
-import SwiftData
-import UniformTypeIdentifiers
-
-// MARK: - 文件内私有辅助
-
-private func isBlank(_ text: String) -> Bool {
-    text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-}
-
-private func questionDisplayText(_ text: String) -> String {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? "（未填写题目）" : trimmed
-}
-
-private func joinedDetail(_ parts: [String]) -> String {
-    parts
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-        .joined(separator: " · ")
-}
-
-// MARK: - ContentView
 
 struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab = 0
+    @State private var librarySubject: Subject? = nil
+    @State private var mistakeFilter: MistakeFilter = .all
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            LibraryView()
-                .tabItem { Label("资料库", systemImage: "books.vertical") }
-                .tag(0)
-            MistakesView()
-                .tabItem { Label("错题本", systemImage: "checklist") }
+            TodayView(
+                onOpenLibrary: { subject in
+                    librarySubject = subject
+                    selectedTab = 2
+                },
+                onOpenMistakes: { filter in
+                    mistakeFilter = filter
+                    selectedTab = 3
+                }
+            )
+            .tabItem {
+                Label("今天", systemImage: "house.fill")
+            }
+            .tag(0)
+
+            AskAIView()
+                .tabItem {
+                    Label("问AI", systemImage: "sparkles")
+                }
                 .tag(1)
-            ReviewView()
-                .tabItem { Label("复习", systemImage: "repeat.circle") }
+
+            LibraryView(selectedSubject: $librarySubject)
+                .tabItem {
+                    Label("资料", systemImage: "books.vertical")
+                }
                 .tag(2)
-            SettingsView()
-                .tabItem { Label("设置", systemImage: "gearshape") }
+
+            MistakesView(filter: $mistakeFilter)
+                .tabItem {
+                    Label("错题", systemImage: "checklist")
+                }
                 .tag(3)
         }
         .tint(AppTheme.accent(colorScheme))
@@ -46,44 +46,351 @@ struct ContentView: View {
     }
 }
 
-// MARK: - LibraryView
+struct TodayView: View {
+    let onOpenLibrary: (Subject) -> Void
+    let onOpenMistakes: (MistakeFilter) -> Void
 
-struct LibraryView: View {
-    @Query(sort: \StudyMaterial.createdAt, order: .reverse) private var materials: [StudyMaterial]
-    @State private var selectedSubject: Subject? = nil
-    @State private var searchText = ""
-    @State private var showImport = false
-    @State private var importMode: ImportMode = .camera
-    @State private var editingMaterial: StudyMaterial? = nil
-    @State private var deletingMaterial: StudyMaterial? = nil
+    @EnvironmentObject private var database: AppDatabase
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.modelContext) private var modelContext
 
-    private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+    @State private var stats = TodayStats()
+    @State private var materialCounts: [String: Int] = [:]
+    @State private var mistakeCounts: [String: Int] = [:]
 
-    private var filtered: [StudyMaterial] {
-        var result = materials
-        if let s = selectedSubject {
-            result = result.filter { $0.subject == s }
-        }
-        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !keyword.isEmpty {
-            result = result.filter { material in
-                if material.title.localizedCaseInsensitiveContains(keyword)
-                    || material.chapter.localizedCaseInsensitiveContains(keyword)
-                    || material.grade.localizedCaseInsensitiveContains(keyword)
-                    || material.subjectRaw.localizedCaseInsensitiveContains(keyword) {
-                    return true
+    private var todayString: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 EEEE"
+        return formatter.string(from: Date())
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if let error = database.setupError, !error.isEmpty {
+                            GlassCard(radius: 16, padding: 16, level: .thin) {
+                                Text(error)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+
+                        Text(todayString)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        GlassCard(
+                            radius: 28,
+                            padding: 20,
+                            level: .hero,
+                            glow: AppTheme.accent(colorScheme)
+                        ) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("今日复习")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("\(stats.dueCount)")
+                                        .font(.system(size: 56, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+
+                                    Text("道待复习")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Text("今日已复习 \(stats.reviewedTodayCount) 道")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+
+                                if stats.dueCount == 0 && stats.mistakeTotal == 0 {
+                                    Text("还没有错题，录入后这里会按间隔排好复习。")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Button {
+                                    onOpenMistakes(.due)
+                                } label: {
+                                    Text("查看待复习错题")
+                                        .font(.headline)
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 54)
+                                        .background(AppTheme.accent(colorScheme))
+                                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                                }
+                                .buttonStyle(PressableButtonStyle())
+                                .disabled(stats.dueCount == 0)
+                                .opacity(stats.dueCount == 0 ? 0.45 : 1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        HStack(spacing: 10) {
+                            statCard(title: "错题总数", value: stats.mistakeTotal)
+
+                            Button {
+                                onOpenMistakes(.notMastered)
+                            } label: {
+                                statCard(title: "未掌握", value: stats.notMasteredCount)
+                            }
+                            .buttonStyle(.plain)
+
+                            statCard(title: "资料", value: stats.materialTotal)
+                        }
+
+                        Text("六科快捷")
+                            .font(.title3.weight(.semibold))
+                            .padding(.top, 2)
+
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)
+                            ],
+                            spacing: 12
+                        ) {
+                            ForEach(Array(Subject.allCases.enumerated()), id: \.element.rawValue) { item in
+                                subjectCard(item.element, index: item.offset)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 96)
                 }
-                return material.pages.contains { page in
-                    page.correctedText.localizedCaseInsensitiveContains(keyword)
-                        || page.ocrText.localizedCaseInsensitiveContains(keyword)
-                        || page.latexText.localizedCaseInsensitiveContains(keyword)
+            }
+            .navigationTitle("今天")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        SettingsView()
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+            }
+            .onAppear {
+                reload()
+            }
+            .onChange(of: database.dataVersion) { _, _ in
+                reload()
+            }
+        }
+    }
+
+    private func statCard(title: String, value: Int) -> some View {
+        GlassCard(radius: 16, padding: 12, level: .thin) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(value)")
+                    .font(.system(.title3, design: .rounded, weight: .semibold))
+                    .monospacedDigit()
+
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func subjectCard(_ subject: Subject, index: Int) -> some View {
+        let color = AppTheme.subjectColor(subject, colorScheme)
+        let materials = materialCounts[subject.rawValue] ?? 0
+        let mistakes = mistakeCounts[subject.rawValue] ?? 0
+
+        return Button {
+            onOpenLibrary(subject)
+        } label: {
+            GlassCard(radius: 20, padding: 16, level: .regular, glow: color) {
+                HStack(alignment: .center, spacing: 12) {
+                    SubjectIconContainer(subject: subject, size: 44)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(subject.rawValue)
+                            .font(.headline)
+
+                        Text("\(materials) 份资料 · \(mistakes) 道错题")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(color)
+                    .frame(height: 3)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
+        }
+        .buttonStyle(.plain)
+        .staggeredEntrance(index: index)
+    }
+
+    private func reload() {
+        stats = database.todayStats()
+        materialCounts = database.subjectMaterialCounts()
+        mistakeCounts = database.subjectMistakeCounts()
+    }
+}
+
+struct AskAIView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    @AppStorage(AISettingsKeys.baseURL) private var baseURL: String = ""
+    @AppStorage(AISettingsKeys.modelName) private var modelName: String = ""
+    @AppStorage(AISettingsKeys.lightModelName) private var lightModelName: String = ""
+
+    @State private var hasMainKey = false
+    @State private var hasLightKey = false
+    @State private var showSettings = false
+
+    private var mainConfigured: Bool {
+        !baseURL.isEmpty && !modelName.isEmpty && hasMainKey
+    }
+
+    private var lightConfigured: Bool {
+        !lightModelName.isEmpty && hasLightKey
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        GlassCard(
+                            radius: 28,
+                            padding: 20,
+                            level: .hero,
+                            glow: AppTheme.accent(colorScheme)
+                        ) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles")
+                                        .font(.title2)
+                                        .foregroundStyle(AppTheme.accent(colorScheme))
+
+                                    Text("问 AI")
+                                        .font(.title2)
+                                        .fontWeight(.bold)
+                                }
+
+                                Text("拍题讲解、引导追问将在第 4 步开放。现在先把 AI 接口配好，到时直接能用。")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        GlassCard(radius: 16, padding: 16, level: .regular) {
+                            VStack(spacing: 12) {
+                                statusRow(
+                                    title: "主模型（看图讲解）",
+                                    configured: mainConfigured,
+                                    detail: mainConfigured ? modelName : "未配置"
+                                )
+
+                                Divider()
+
+                                statusRow(
+                                    title: "轻量模型（打标签）",
+                                    configured: lightConfigured,
+                                    detail: lightConfigured ? lightModelName : "未配置"
+                                )
+                            }
+                        }
+
+                        GlassCard(radius: 16, padding: 16, level: .thin) {
+                            Text("默认引导模式：先问你的思路，给提示，最后才完整解答；也可以切换直接看答案。没懂的地方可以追问前置知识。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Text("去设置配置 AI")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 54)
+                                .background(AppTheme.accent(colorScheme))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 96)
+                }
+            }
+            .navigationTitle("问 AI")
+            .navigationBarTitleDisplayMode(.large)
+            .onAppear {
+                readKeys()
+            }
+            .onChange(of: showSettings) { _, isShowing in
+                if !isShowing {
+                    readKeys()
+                }
+            }
+            .sheet(isPresented: $showSettings) {
+                NavigationStack {
+                    SettingsView()
                 }
             }
         }
-        return result
     }
+
+    private func statusRow(title: String, configured: Bool, detail: String) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 0)
+
+            Image(systemName: configured ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.title3)
+                .foregroundStyle(configured ? Color.green : Color.orange)
+        }
+    }
+
+    private func readKeys() {
+        hasMainKey = !(KeychainHelper.read(for: AISettingsKeys.apiKey) ?? "").isEmpty
+        hasLightKey = !(KeychainHelper.read(for: AISettingsKeys.lightAPIKey) ?? "").isEmpty
+    }
+}
+struct LibraryView: View {
+    @Binding var selectedSubject: Subject?
+    @EnvironmentObject private var database: AppDatabase
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var searchText: String = ""
+    @State private var materials: [Material] = []
+    @State private var counts: [String: Int] = [:]
+    @State private var pageCounts: [String: Int] = [:]
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -93,119 +400,83 @@ struct LibraryView: View {
         NavigationStack {
             ZStack {
                 AuroraBackground()
+
                 ScrollView {
-                    LazyVStack(spacing: 14) {
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(Array(Subject.allCases.enumerated()), id: \.element.rawValue) { index, subject in
-                                subjectCell(subject, index: index)
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        LazyVGrid(
+                            columns: [
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)
+                            ],
+                            spacing: 12
+                        ) {
+                            ForEach(Array(Subject.allCases.enumerated()), id: \.offset) { index, subject in
+                                subjectCell(subject)
+                                    .staggeredEntrance(index: index)
                             }
                         }
-                        sectionHeader
-                        if filtered.isEmpty {
-                            if isSearching {
-                                EmptyStateView(icon: "magnifyingglass",
-                                               title: "没搜到相关资料",
-                                               message: "换个关键词试试，标题、章节和每页文字都能搜。")
-                                    .padding(.top, 24)
-                            } else {
-                                EmptyStateView(icon: "books.vertical",
-                                               title: "还没有资料",
-                                               message: "拍照或导入教辅后，会按学科归档到这里。",
-                                               actionTitle: "导入第一份资料") {
-                                    importMode = .camera
-                                    showImport = true
+
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(
+                                isSearching
+                                ? "搜索结果"
+                                : (selectedSubject.map { "\($0.rawValue)资料" } ?? "最近资料")
+                            )
+                            .font(.title3.weight(.semibold))
+
+                            Spacer()
+
+                            if selectedSubject != nil {
+                                Button("查看全部") {
+                                    withAnimation(AppTheme.standardSpring) {
+                                        selectedSubject = nil
+                                    }
                                 }
-                                .padding(.top, 24)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(AppTheme.accent)
                             }
+                        }
+
+                        if materials.isEmpty {
+                            EmptyStateView(
+                                icon: isSearching ? "magnifyingglass" : "books.vertical",
+                                title: isSearching ? "没搜到相关资料" : "还没有资料",
+                                message: isSearching
+                                    ? "换个关键词试试"
+                                    : "扫描导入将在第 2 步开放，导入后按学科归档到这里。",
+                                actionTitle: nil,
+                                action: nil
+                            )
                         } else {
-                            ForEach(Array(filtered.enumerated()), id: \.element.id) { i, m in
-                                NavigationLink {
-                                    MaterialDetailView(material: m)
-                                } label: {
-                                    recentRow(m)
-                                }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button {
-                                        editingMaterial = m
-                                    } label: {
-                                        Label("编辑资料", systemImage: "pencil")
-                                    }
-                                    Button(role: .destructive) {
-                                        deletingMaterial = m
-                                    } label: {
-                                        Label("删除资料", systemImage: "trash")
-                                    }
-                                }
-                                .staggeredEntrance(index: min(i + 6, 12))
+                            ForEach(Array(materials.enumerated()), id: \.element.id) { index, material in
+                                materialRow(material)
+                                    .staggeredEntrance(index: index)
                             }
                         }
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 96)
                 }
-                .sensoryFeedback(.selection, trigger: selectedSubject)
             }
-            .navigationTitle("资料库")
+            .navigationTitle("资料")
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "搜索标题、章节或页文字")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            importMode = .camera
-                            showImport = true
-                        } label: {
-                            Label("拍照扫描", systemImage: "doc.viewfinder")
-                        }
-                        Button {
-                            importMode = .photos
-                            showImport = true
-                        } label: {
-                            Label("相册多选导入", systemImage: "photo.on.rectangle")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                    }
-                    .accessibilityLabel("新增资料")
-                }
+            .onAppear {
+                reload()
             }
-            .sheet(isPresented: $showImport) {
-                ImportMaterialView(initialMode: importMode)
+            .onChange(of: database.dataVersion) { _, _ in
+                reload()
             }
-            .sheet(isPresented: Binding(
-                get: { editingMaterial != nil },
-                set: { if !$0 { editingMaterial = nil } }
-            )) {
-                if let material = editingMaterial {
-                    EditMaterialView(material: material)
-                }
+            .onChange(of: selectedSubject) { _, _ in
+                reload()
             }
-            .confirmationDialog(
-                "删除这份资料？",
-                isPresented: Binding(
-                    get: { deletingMaterial != nil },
-                    set: { if !$0 { deletingMaterial = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                Button("删除", role: .destructive) {
-                    if let material = deletingMaterial {
-                        deleteMaterial(material, context: modelContext)
-                    }
-                    deletingMaterial = nil
-                }
-                Button("取消", role: .cancel) { deletingMaterial = nil }
-            } message: {
-                Text("页和图片一并删除")
+            .onChange(of: searchText) { _, _ in
+                reload()
             }
         }
     }
 
-    private func subjectCell(_ subject: Subject, index: Int) -> some View {
-        let color = AppTheme.subjectColor(subject, colorScheme)
-        let count = materials.filter { $0.subject == subject }.count
+    private func subjectCell(_ subject: Subject) -> some View {
         let isSelected = selectedSubject == subject
 
         return Button {
@@ -213,160 +484,139 @@ struct LibraryView: View {
                 selectedSubject = isSelected ? nil : subject
             }
         } label: {
-            GlassCard(radius: 20, padding: 16, level: .regular, glow: color) {
+            GlassCard(
+                radius: 20,
+                padding: 16,
+                level: .regular,
+                glow: AppTheme.subjectColor(subject)
+            ) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 0) {
+                    HStack {
+                        Capsule()
+                            .fill(AppTheme.subjectColor(subject))
+                            .frame(width: 28, height: 3)
+                        Spacer()
+                    }
+
+                    HStack(alignment: .center) {
                         SubjectIconContainer(subject: subject, size: 44)
-                        Spacer(minLength: 0)
+                        Spacer(minLength: 8)
                         if isSelected {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.title3)
-                                .foregroundStyle(color)
-                                .transition(.opacity.combined(with: .scale))
+                                .foregroundStyle(AppTheme.subjectColor(subject))
                         }
                     }
+
                     Text(subject.rawValue)
                         .font(.headline)
-                        .foregroundStyle(.primary)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("\(count)")
-                            .font(.title3.weight(.semibold))
-                            .fontDesign(.rounded)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                        Text("份资料")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                        .lineLimit(1)
+
+                    Text("\(counts[subject.rawValue] ?? 0) 份资料")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .overlay(alignment: .top) {
-                Capsule()
-                    .fill(color)
-                    .frame(height: 3)
-                    .padding(.horizontal, 16)
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(color.opacity(isSelected ? 0.55 : 0), lineWidth: 1.5)
+                    .stroke(
+                        isSelected ? AppTheme.subjectColor(subject) : Color.clear,
+                        lineWidth: 2
+                    )
             }
         }
-        .buttonStyle(PressableButtonStyle())
-        .contentShape(Rectangle())
-        .staggeredEntrance(index: index)
-        .animation(AppTheme.standardSpring, value: isSelected)
+        .buttonStyle(.plain)
     }
 
-    private var sectionHeader: some View {
-        HStack(spacing: 8) {
-            Text(isSearching ? "搜索结果" : (selectedSubject.map { "\($0.rawValue)资料" } ?? "最近资料"))
-                .font(.title3.weight(.semibold))
-            Spacer(minLength: 0)
-            if selectedSubject != nil {
-                Button("查看全部") {
-                    withAnimation(AppTheme.standardSpring) {
-                        selectedSubject = nil
-                    }
-                }
-                .font(.footnote)
-                .foregroundStyle(AppTheme.accent(colorScheme))
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.top, 6)
-    }
-
-    private func recentRow(_ m: StudyMaterial) -> some View {
-        let color = AppTheme.subjectColor(m.subject, colorScheme)
-        return GlassCard(radius: 16, padding: 14, level: .thin, glow: color) {
+    private func materialRow(_ material: Material) -> some View {
+        GlassCard(
+            radius: 16,
+            padding: 14,
+            level: .thin,
+            glow: AppTheme.subjectColor(material.subject)
+        ) {
             HStack(spacing: 12) {
-                if let first = m.pages.sorted(by: { $0.pageIndex < $1.pageIndex }).first {
-                    MaterialThumbnail(fileName: first.imageFileName, width: 40, height: 52)
-                } else {
-                    SubjectIconContainer(subject: m.subject, size: 40)
-                }
+                SubjectIconContainer(subject: material.subject, size: 40)
+
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(m.title.isEmpty ? "未命名资料" : m.title)
+                    Text(blankText(material.title, fallback: "未命名资料"))
                         .font(.headline)
                         .lineLimit(1)
+
                     HStack(spacing: 6) {
-                        SubjectBadge(subject: m.subject)
-                        if let sub = subtitle(for: m) {
-                            Text(sub)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        SubjectBadge(subject: material.subject)
+
+                        Text(materialMeta(material))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 0)
-                Text("\(m.pages.count) 页")
-                    .font(.caption)
-                    .monospacedDigit()
+
+                Spacer(minLength: 8)
+
+                Text("\(pageCounts[material.id] ?? 0) 页")
+                    .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
         }
     }
 
-    private func subtitle(for m: StudyMaterial) -> String? {
-        let parts = [m.grade, m.chapter].filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: "·")
+    private func materialMeta(_ material: Material) -> String {
+        [material.grade, material.chapter]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "·")
+    }
+
+    private func reload() {
+        let fetchedMaterials = database.fetchMaterials(
+            subject: selectedSubject,
+            searchText: searchText
+        )
+
+        materials = fetchedMaterials
+        counts = database.subjectMaterialCounts()
+
+        var newPageCounts: [String: Int] = [:]
+        for material in fetchedMaterials {
+            newPageCounts[material.id] = database.pageCount(materialId: material.id)
+        }
+        pageCounts = newPageCounts
     }
 }
 
-// MARK: - MistakesView
-
 struct MistakesView: View {
-    private enum Filter: Equatable {
-        case all
-        case subject(Subject)
-        case notMastered
-        case due
-    }
+    @Binding var filter: MistakeFilter
+    @EnvironmentObject private var database: AppDatabase
+    @Environment(\.colorScheme) private var colorScheme
 
-    @Query(sort: \Mistake.createdAt, order: .reverse) private var mistakes: [Mistake]
-    @Environment(\.colorScheme) private var scheme
-    @State private var filter: Filter = .all
-
-    private var endOfToday: Date {
-        Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: .now)) ?? .now
-    }
-
-    private var filteredMistakes: [Mistake] {
-        let base = mistakes
-        switch filter {
-        case .all:
-            return base
-        case .subject(let subject):
-            return base.filter { $0.subject == subject }
-        case .notMastered:
-            return base.filter { $0.mastery == .notMastered }
-        case .due:
-            return base.filter { $0.nextReviewDate <= endOfToday }
-        }
-    }
+    @State private var mistakes: [Mistake] = []
 
     var body: some View {
         NavigationStack {
             ZStack {
                 AuroraBackground()
+
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         filterChips
 
-                        if filteredMistakes.isEmpty {
-                            emptyView
+                        if mistakes.isEmpty {
+                            EmptyStateView(
+                                icon: "checklist",
+                                title: filter == .all ? "还没有错题" : "没有符合条件的错题",
+                                message: emptyMessage,
+                                actionTitle: nil,
+                                action: nil
+                            )
                         } else {
-                            ForEach(Array(filteredMistakes.enumerated()), id: \.element.id) { index, mistake in
+                            ForEach(Array(mistakes.enumerated()), id: \.element.id) { index, mistake in
                                 if index == 0 {
-                                    heroCard(for: mistake)
+                                    heroMistakeCard(mistake)
                                         .staggeredEntrance(index: index)
                                 } else {
-                                    compactCard(for: mistake)
+                                    compactMistakeCard(mistake)
                                         .staggeredEntrance(index: index)
                                 }
                             }
@@ -377,8 +627,17 @@ struct MistakesView: View {
                     .padding(.bottom, 96)
                 }
             }
-            .navigationTitle("错题本")
+            .navigationTitle("错题")
             .navigationBarTitleDisplayMode(.large)
+            .onAppear {
+                reload()
+            }
+            .onChange(of: database.dataVersion) { _, _ in
+                reload()
+            }
+            .onChange(of: filter) { _, _ in
+                reload()
+            }
             .sensoryFeedback(.selection, trigger: filter)
         }
     }
@@ -389,325 +648,156 @@ struct MistakesView: View {
                 FilterChip(
                     title: "全部",
                     icon: "square.grid.2x2",
-                    color: AppTheme.accent(scheme),
-                    isSelected: filter == .all
-                ) {
-                    withAnimation(AppTheme.standardSpring) { filter = .all }
-                }
+                    color: AppTheme.accent,
+                    isSelected: filter == .all,
+                    action: { setFilter(.all) }
+                )
 
-                ForEach(Subject.allCases, id: \.self) { subject in
+                ForEach(Array(Subject.allCases.enumerated()), id: \.offset) { _, subject in
                     FilterChip(
                         title: subject.rawValue,
                         icon: AppTheme.subjectIcon(subject),
-                        color: AppTheme.subjectColor(subject, scheme),
-                        isSelected: filter == .subject(subject)
-                    ) {
-                        withAnimation(AppTheme.standardSpring) { filter = .subject(subject) }
-                    }
+                        color: AppTheme.subjectColor(subject),
+                        isSelected: filter == .subject(subject),
+                        action: { setFilter(.subject(subject)) }
+                    )
                 }
 
                 FilterChip(
                     title: "未掌握",
                     icon: "exclamationmark.circle",
-                    color: AppTheme.accent(scheme),
-                    isSelected: filter == .notMastered
-                ) {
-                    withAnimation(AppTheme.standardSpring) { filter = .notMastered }
-                }
+                    color: .orange,
+                    isSelected: filter == .notMastered,
+                    action: { setFilter(.notMastered) }
+                )
 
                 FilterChip(
                     title: "待复习",
                     icon: "clock.arrow.circlepath",
-                    color: AppTheme.accent(scheme),
-                    isSelected: filter == .due
-                ) {
-                    withAnimation(AppTheme.standardSpring) { filter = .due }
-                }
+                    color: AppTheme.accent,
+                    isSelected: filter == .due,
+                    action: { setFilter(.due) }
+                )
             }
-            .padding(.vertical, 2)
         }
-        .scrollClipDisabled()
     }
 
-    private func heroCard(for mistake: Mistake) -> some View {
-        let color = AppTheme.subjectColor(mistake.subject, scheme)
-        return GlassCard(radius: 24, padding: 20, level: .hero, glow: color) {
-            VStack(alignment: .leading, spacing: 10) {
+    private func heroMistakeCard(_ mistake: Mistake) -> some View {
+        GlassCard(
+            radius: 24,
+            padding: 20,
+            level: .hero,
+            glow: AppTheme.subjectColor(mistake.subject)
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("最新错题")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(color)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(color.opacity(0.08), in: Capsule())
+                        .foregroundStyle(AppTheme.subjectColor(mistake.subject))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(AppTheme.subjectColor(mistake.subject).opacity(0.14))
+                        )
 
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
 
                     MasteryBadge(status: mistake.mastery, subject: mistake.subject)
                 }
 
-                Text(questionDisplayText(mistake.questionText))
+                Text(questionTextOrPlaceholder(mistake.questionText))
                     .font(.title3.weight(.semibold))
                     .lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                if !isBlank(mistake.errorReasonRaw) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.bubble")
-                        Text(mistake.errorReasonRaw)
-                            .lineLimit(2)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                if !mistake.errorReasonRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(mistake.errorReasonRaw)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
                 }
 
-                if !mistake.knowledgePoints.isEmpty {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "lightbulb")
-                        Text(joinedDetail(mistake.knowledgePoints))
-                            .lineLimit(1)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                if !joinedKnowledge(mistake.knowledgePoints).isEmpty {
+                    Text(joinedKnowledge(mistake.knowledgePoints))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
 
                 HStack(spacing: 8) {
                     SubjectBadge(subject: mistake.subject)
 
-                    Spacer(minLength: 0)
-
-                    Text("错\(mistake.wrongCount)次·复习\(mistake.reviewCount)次")
-                        .font(.caption.monospacedDigit())
+                    Text("错\(mistake.wrongCount)次 · 复习\(mistake.reviewCount)次")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.top, 2)
             }
-        }
-        .overlay(alignment: .top) {
-            Capsule()
-                .fill(color)
-                .frame(height: 3)
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
         }
     }
 
-    private func compactCard(for mistake: Mistake) -> some View {
-        let color = AppTheme.subjectColor(mistake.subject, scheme)
-        return GlassCard(radius: 16, padding: 14, level: .thin, glow: color) {
+    private func compactMistakeCard(_ mistake: Mistake) -> some View {
+        GlassCard(
+            radius: 16,
+            padding: 14,
+            level: .thin,
+            glow: AppTheme.subjectColor(mistake.subject)
+        ) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     SubjectBadge(subject: mistake.subject)
-
-                    Spacer(minLength: 0)
-
                     MasteryBadge(status: mistake.mastery, subject: mistake.subject)
+                    Spacer(minLength: 0)
                 }
 
-                Text(questionDisplayText(mistake.questionText))
+                Text(questionTextOrPlaceholder(mistake.questionText))
                     .font(.subheadline.weight(.medium))
                     .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                if !isBlank(mistake.errorReasonRaw) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.bubble")
-                        Text(mistake.errorReasonRaw)
-                            .lineLimit(1)
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                if !mistake.errorReasonRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(mistake.errorReasonRaw)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
             }
         }
-    }
-
-    private var emptyView: some View {
-        EmptyStateView(
-            icon: "checklist",
-            title: emptyTitle,
-            message: emptyMessage
-        )
-        .padding(.top, 40)
-    }
-
-    private var emptyTitle: String {
-        if case .all = filter { return "暂无错题" }
-        return "没有符合条件的错题"
     }
 
     private var emptyMessage: String {
         switch filter {
         case .all:
-            return "记录下第一道错题，开始你的复习计划。"
+            return "错题录入将在第 3 步开放，录入后按间隔进入每日复习。"
         case .subject(let subject):
-            return "\(subject.rawValue)暂时没有错题，继续保持。"
+            return "\(subject.rawValue)还没有错题，或都已完成复习。"
         case .notMastered:
-            return "没有未掌握的错题，状态不错。"
+            return "所有错题都掌握啦，继续保持。"
         case .due:
-            return "今天没有待复习的错题，休息一下吧。"
+            return "今天没有到期待复习的错题。"
         }
+    }
+
+    private func setFilter(_ newFilter: MistakeFilter) {
+        withAnimation(AppTheme.standardSpring) {
+            filter = newFilter
+        }
+    }
+
+    private func reload() {
+        mistakes = database.fetchMistakes(filter: filter)
     }
 }
 
-// MARK: - ReviewView
+private func blankText(_ text: String, fallback: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : text
+}
 
-struct ReviewView: View {
-    @Environment(\.colorScheme) private var scheme
-    @Query private var mistakes: [Mistake]
-    @Query private var reviewLogs: [ReviewLog]
+private func questionTextOrPlaceholder(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "（未填写题目）" : text
+}
 
-    private var accent: Color { AppTheme.accent(scheme) }
-
-    private var endOfToday: Date {
-        let start = Calendar.current.startOfDay(for: .now)
-        return Calendar.current.date(byAdding: .day, value: 1, to: start) ?? .distantFuture
-    }
-
-    private var dueMistakes: [Mistake] {
-        mistakes.filter { $0.nextReviewDate <= endOfToday }
-            .sorted { $0.nextReviewDate < $1.nextReviewDate }
-    }
-
-    private var todayReviewedCount: Int {
-        Set(reviewLogs.filter { Calendar.current.isDateInToday($0.reviewedAt) }.map(\.mistakeID)).count
-    }
-
-    private var progress: Double {
-        let total = todayReviewedCount + dueMistakes.count
-        return total == 0 ? 0 : Double(todayReviewedCount) / Double(total)
-    }
-
-    private var notMasteredCount: Int { mistakes.filter { $0.mastery == .notMastered }.count }
-    private var reviewingCount: Int { mistakes.filter { $0.mastery == .reviewing }.count }
-    private var masteredCount: Int { mistakes.filter { $0.mastery == .mastered }.count }
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                AuroraBackground()
-                    .ignoresSafeArea()
-
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        GlassCard(radius: 28, padding: 20, level: .hero, glow: accent) {
-                            VStack(alignment: .leading, spacing: 16) {
-                                HStack(spacing: 16) {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text("今日复习")
-                                            .font(.footnote)
-                                            .foregroundStyle(.secondary)
-
-                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                            Text("\(dueMistakes.count)")
-                                                .font(.system(size: 44, weight: .semibold, design: .rounded).monospacedDigit())
-                                                .contentTransition(.numericText())
-                                            Text("道待复习")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                        }
-
-                                        Text("今日已复习 \(todayReviewedCount) 道")
-                                            .font(.footnote)
-                                            .foregroundStyle(.secondary)
-                                            .monospacedDigit()
-                                    }
-
-                                    Spacer(minLength: 0)
-
-                                    ZStack {
-                                        ProgressRing(progress: progress, size: 104, lineWidth: 10, color: accent)
-                                        VStack(spacing: 0) {
-                                            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                                                Text("\(Int(min(progress, 1) * 100))")
-                                                    .font(.title3.weight(.semibold).monospacedDigit())
-                                                    .fontDesign(.rounded)
-                                                Text("%")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                VStack(spacing: 8) {
-                                    Button {
-                                    } label: {
-                                        Text("开始复习")
-                                            .font(.headline)
-                                            .foregroundStyle(.white)
-                                            .frame(maxWidth: .infinity)
-                                            .frame(height: 54)
-                                            .background(accent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    }
-                                    .buttonStyle(PressableButtonStyle())
-                                    .disabled(true)
-                                    .opacity(0.45)
-
-                                    Text("复习做题将在下一块启用")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .center)
-                                }
-                            }
-                        }
-                        .staggeredEntrance(index: 0)
-
-                        HStack(spacing: 10) {
-                            statCard("未掌握", count: notMasteredCount, color: .red)
-                            statCard("复习中", count: reviewingCount, color: .orange)
-                            statCard("已掌握", count: masteredCount, color: .green)
-                        }
-                        .staggeredEntrance(index: 1)
-
-                        if !dueMistakes.isEmpty {
-                            Text("今日到期")
-                                .font(.title3.weight(.semibold))
-                                .padding(.top, 2)
-
-                            ForEach(Array(dueMistakes.enumerated()), id: \.element.persistentModelID) { index, mistake in
-                                GlassCard(radius: 16, padding: 12, level: .thin, glow: nil) {
-                                    HStack(spacing: 12) {
-                                        SubjectBadge(subject: mistake.subject)
-                                        Text(questionDisplayText(mistake.questionText))
-                                            .font(.subheadline.weight(.medium))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                                .staggeredEntrance(index: index + 2)
-                            }
-                        } else {
-                            EmptyStateView(
-                                icon: "checkmark.seal",
-                                title: "今天没有待复习的题",
-                                message: "录入错题后，这里会按间隔复习排好。"
-                            )
-                        }
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 96)
-                }
-                .scrollIndicators(.hidden)
-            }
-            .navigationTitle("今日复习")
-            .navigationBarTitleDisplayMode(.large)
-        }
-    }
-
-    private func statCard(_ title: String, count: Int, color: Color) -> some View {
-        GlassCard(radius: 16, padding: 12, level: .thin, glow: nil) {
-            VStack(spacing: 4) {
-                Text("\(count)")
-                    .font(.title3.weight(.semibold).monospacedDigit())
-                    .fontDesign(.rounded)
-                    .foregroundStyle(color)
-                Text(title)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .frame(maxWidth: .infinity)
-    }
+private func joinedKnowledge(_ points: [String]) -> String {
+    points
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .joined(separator: " · ")
 }
