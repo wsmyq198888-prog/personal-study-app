@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 9
+    static let schemaVersion = 10
 
     init() {
         do {
@@ -447,6 +447,58 @@ final class AppDatabase: ObservableObject {
                           on: "embedding_chunks", columns: ["sourceKind", "sourceId"])
             try db.create(index: "idx_embedding_chunks_model",
                           on: "embedding_chunks", columns: ["modelId"])
+        }
+
+
+        migrator.registerMigration("v10") { db in
+            // Agent 智能学习助手：自动整理/分析字段 + 任务/档案/逐页知识地图/动作日志
+            // 迁移前 setup() 已按 schemaVersion 变化自动备份 study.sqlite（含 WAL）。
+            try db.alter(table: "materials") { t in
+                t.add(column: "agentSummary", .text).notNull().defaults(to: "")
+                t.add(column: "agentOrganizedAt", .datetime)
+            }
+            try db.alter(table: "mistakes") { t in
+                t.add(column: "myProcessText", .text).notNull().defaults(to: "")
+                t.add(column: "solutionMethodsText", .text).notNull().defaults(to: "")
+                t.add(column: "agentSourceRefsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "agentAnalyzedAt", .datetime)
+            }
+            try db.create(table: "agent_tasks") { t in
+                t.column("id", .text).primaryKey()
+                t.column("kind", .text).notNull().defaults(to: "")
+                t.column("targetId", .text).notNull().defaults(to: "")
+                t.column("status", .text).notNull().defaults(to: "pending")
+                t.column("userNote", .text).notNull().defaults(to: "")
+                t.column("resultText", .text).notNull().defaults(to: "")
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(table: "agent_profile") { t in
+                t.column("id", .text).primaryKey()
+                t.column("profileJSON", .text).notNull().defaults(to: "{}")
+                t.column("summaryText", .text).notNull().defaults(to: "")
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(table: "agent_page_index") { t in
+                t.column("id", .text).primaryKey()
+                t.column("materialId", .text).notNull().defaults(to: "")
+                t.column("pageId", .text).notNull().defaults(to: "")
+                t.column("pageIndex", .integer).notNull().defaults(to: 0)
+                t.column("knowledgePointsJSON", .text).notNull().defaults(to: "[]")
+                t.column("summary", .text).notNull().defaults(to: "")
+                t.column("examplesText", .text).notNull().defaults(to: "")
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(index: "idx_agent_page_index_material",
+                          on: "agent_page_index", columns: ["materialId", "pageIndex"])
+            try db.create(table: "agent_actions") { t in
+                t.column("id", .text).primaryKey()
+                t.column("kind", .text).notNull().defaults(to: "")
+                t.column("detail", .text).notNull().defaults(to: "")
+                t.column("undoJSON", .text).notNull().defaults(to: "{}")
+                t.column("createdAt", .datetime)
+                t.column("undoneAt", .datetime)
+            }
         }
 
         try migrator.migrate(pool)

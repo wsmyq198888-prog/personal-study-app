@@ -57,6 +57,9 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
     var urlString: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    // Agent 自动整理（v10）：摘要与整理时间，旧备份无此字段默认空
+    var agentSummary: String = ""
+    var agentOrganizedAt: Date?
 
     init(
         id: String = UUID().uuidString,
@@ -95,10 +98,13 @@ struct Material: Codable, FetchableRecord, PersistableRecord, Identifiable, Equa
         urlString = try c.decodeIfPresent(String.self, forKey: .urlString) ?? ""
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        agentSummary = try c.decodeIfPresent(String.self, forKey: .agentSummary) ?? ""
+        agentOrganizedAt = try c.decodeIfPresent(Date.self, forKey: .agentOrganizedAt)
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, subjectRaw, grade, chapter, sourceType, tagsJSON, urlString, createdAt, updatedAt
+        case agentSummary, agentOrganizedAt
     }
 
     var tags: [String] {
@@ -186,6 +192,11 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
     var totalTimeSeconds: Int = 0
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
+    // Agent 自动分析（v10）：提取的手写过程、多解法、资料出处定位、分析时间
+    var myProcessText: String = ""
+    var solutionMethodsText: String = ""
+    var agentSourceRefsJSON: String = "[]"
+    var agentAnalyzedAt: Date?
 
     init(
         id: String = UUID().uuidString,
@@ -300,6 +311,10 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         totalTimeSeconds = try c.decodeIfPresent(Int.self, forKey: .totalTimeSeconds) ?? 0
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        myProcessText = try c.decodeIfPresent(String.self, forKey: .myProcessText) ?? ""
+        solutionMethodsText = try c.decodeIfPresent(String.self, forKey: .solutionMethodsText) ?? ""
+        agentSourceRefsJSON = try c.decodeIfPresent(String.self, forKey: .agentSourceRefsJSON) ?? "[]"
+        agentAnalyzedAt = try c.decodeIfPresent(Date.self, forKey: .agentAnalyzedAt)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -309,6 +324,7 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         case reviewCount, intervalDays, nextReviewDate, lastReviewDate, totalTimeSeconds, createdAt, updatedAt
         case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
         case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
+        case myProcessText, solutionMethodsText, agentSourceRefsJSON, agentAnalyzedAt
     }
 
     var tags: [String] {
@@ -485,6 +501,7 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         case intervalDays, nextReviewDate, lastReviewDate, consecutiveCorrect, createdAt, updatedAt
         case fsrsStability, fsrsDifficulty, fsrsCardState, fsrsReps, fsrsLapses
         case fsrsScheduledDays, fsrsElapsedDays, fsrsLearningSteps
+        case myProcessText, solutionMethodsText, agentSourceRefsJSON, agentAnalyzedAt
     }
 
     var subject: Subject {
@@ -979,5 +996,80 @@ struct CourseRecommendation: Codable, FetchableRecord, PersistableRecord, Identi
     var keywords: [String] {
         get { decodeKnowledgePoints(keywordsJSON) }
         set { keywordsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+// MARK: - Agent 智能学习助手（v10）
+
+/// Agent 后台任务：资料自动整理 / 错题自动分析 / 等待用户确认
+struct AgentTask: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "agent_tasks"
+    var id: String = UUID().uuidString
+    var kind: String = ""        // material / mistake
+    var targetId: String = ""
+    var status: String = "pending" // pending/asking/running/done/failed/skipped
+    var userNote: String = ""
+    var resultText: String = ""
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+}
+
+/// Agent 记忆档案（单行 id="main"，由本地数据派生，可重算，不进备份）
+struct AgentProfileRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "agent_profile"
+    var id: String = "main"
+    var profileJSON: String = "{}"
+    var summaryText: String = ""
+    var updatedAt: Date = Date()
+}
+
+/// 资料逐页知识地图：页码 → 知识点 → 例题（Agent 消化教辅后生成）
+struct AgentPageIndex: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "agent_page_index"
+    var id: String = UUID().uuidString
+    var materialId: String = ""
+    var pageId: String = ""
+    var pageIndex: Int = 0
+    var knowledgePointsJSON: String = "[]"
+    var summary: String = ""
+    var examplesText: String = ""
+    var updatedAt: Date = Date()
+
+    var knowledgePoints: [String] {
+        get { decodeKnowledgePoints(knowledgePointsJSON) }
+        set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+/// Agent 动作日志（对话办事可撤销）
+struct AgentActionRecord: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "agent_actions"
+    var id: String = UUID().uuidString
+    var kind: String = ""
+    var detail: String = ""
+    var undoJSON: String = "{}"
+    var createdAt: Date = Date()
+    var undoneAt: Date?
+}
+
+/// 错题分析定位到的资料出处（存 mistakes.agentSourceRefsJSON）
+struct AgentSourceRef: Codable, Identifiable, Equatable {
+    var id: String { materialId + "|" + pageId }
+    var materialId: String = ""
+    var materialTitle: String = ""
+    var pageId: String = ""
+    var pageIndex: Int = 0
+    var knowledgePoint: String = ""
+}
+
+extension Mistake {
+    var agentSourceRefs: [AgentSourceRef] {
+        get { (try? JSONDecoder().decode([AgentSourceRef].self, from: Data(agentSourceRefsJSON.utf8))) ?? [] }
+        set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let text = String(data: data, encoding: .utf8) {
+                agentSourceRefsJSON = text
+            }
+        }
     }
 }

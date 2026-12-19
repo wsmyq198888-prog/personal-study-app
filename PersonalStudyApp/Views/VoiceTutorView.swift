@@ -350,7 +350,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         chunksEnqueuedThisTurn = 0
 
         var messages: [AIChatMessage] = [
-            AIChatMessage(role: .system, text: AIService.voiceSystemPrompt(subject: subject))
+            AIChatMessage(role: .system, text: AIService.voiceSystemPrompt(subject: subject) + "\n" + AgentCenter.shared.profileContext(database: database))
         ]
         // 历史轮次裁剪：只带最近 8 轮且单轮截断，上下文越短模型首字越快
         for turn in turns.suffix(8) {

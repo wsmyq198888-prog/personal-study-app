@@ -68,6 +68,7 @@ struct MistakeEditorView: View {
     @State private var activeSheet: MistakeEditorSheet?
 
     @State private var isSaving = false
+    @State private var agentIntakeMistakeId: String?
     @State private var showAlert = false
     @State private var alertMessage = ""
 
@@ -123,6 +124,16 @@ struct MistakeEditorView: View {
             }
             .sheet(item: $activeSheet) { sheet in
                 sheetContent(sheet)
+            }
+            .sheet(item: Binding(
+                get: { agentIntakeMistakeId.map { AgentIntakeItem(id: $0) } },
+                set: { agentIntakeMistakeId = $0?.id }
+            )) { item in
+                AgentMistakeIntakeView(mistakeId: item.id) {
+                    agentIntakeMistakeId = nil
+                    dismiss()
+                }
+                .environmentObject(database)
             }
             .alert("提示", isPresented: $showAlert) {
                 Button("好", role: .cancel) { }
@@ -496,7 +507,13 @@ struct MistakeEditorView: View {
 
             database.bumpDataVersion()
             onSaved()
-            dismiss()
+            if existing == nil && UserDefaults.standard.agentEnabled {
+                // Agent 主动询问：当时怎么想的/卡在哪，提取手写过程后自动分析
+                AgentCenter.shared.markAsking(database: database, mistakeId: mistake.id)
+                agentIntakeMistakeId = mistake.id
+            } else {
+                dismiss()
+            }
         } catch {
             isSaving = false
             alertMessage = "保存失败：\(error.localizedDescription)"
@@ -745,6 +762,7 @@ struct MistakeDetailView: View {
                     } else {
                         mistakeHeaderCard
                         mistakeQuestionCard
+                        mistakeAgentCards
                         mistakeAnswerCards
                         mistakeRedoButton
                         mistakeCardButton
@@ -1441,5 +1459,58 @@ struct MistakeRedoView: View {
             showError = true
         }
         submitting = false
+    }
+}
+private struct AgentIntakeItem: Identifiable { let id: String }
+
+extension MistakeDetailView {
+    @ViewBuilder
+    var mistakeAgentCards: some View {
+        if !mistake.myProcessText.isEmpty {
+            mistakeInfoCard(title: "我当时的过程（Agent 提取）") {
+                Text(mistake.myProcessText).font(.body)
+            }
+        }
+        if !mistake.solutionMethodsText.isEmpty {
+            mistakeInfoCard(title: "多解法") {
+                LatexTextView(text: mistake.solutionMethodsText)
+            }
+        }
+        if !mistake.agentSourceRefs.isEmpty {
+            mistakeInfoCard(title: "去你的资料里看这一页") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(mistake.agentSourceRefs) { ref in
+                        NavigationLink {
+                            MaterialDetailView(
+                                materialId: ref.materialId,
+                                initialMaterial: Material(id: ref.materialId, title: ref.materialTitle),
+                                initialPageIndex: ref.pageIndex
+                            )
+                        } label: {
+                            HStack {
+                                Image(systemName: "book.pages")
+                                Text("《\(ref.materialTitle)》第 \(ref.pageIndex + 1) 页\(ref.knowledgePoint.isEmpty ? "" : " · \(ref.knowledgePoint)")")
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Text("Agent 已结合这一页给你讲，点开看原页对照。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        if mistake.agentAnalyzedAt == nil && UserDefaults.standard.agentEnabled {
+            Button {
+                AgentCenter.shared.markAsking(database: database, mistakeId: mistake.id)
+                AgentCenter.shared.enqueueMistakeAnalysis(database: database, mistakeId: mistake.id, userNote: "")
+            } label: {
+                Label("让 Agent 分析这道题（错因+多解法+定位资料页）", systemImage: "sparkles")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PressableButtonStyle())
+        }
     }
 }

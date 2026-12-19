@@ -20,6 +20,8 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.voicePresetId) private var voicePresetId = ""
     @State private var previewSynthesizer = AVSpeechSynthesizer()
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+    @AppStorage(AgentSettingsKeys.enabled) private var agentEnabled = true
+    @AppStorage(AgentSettingsKeys.autoOrganize) private var agentAutoOrganize = true
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
     @AppStorage(ReviewSettingsKeys.reminderHour) private var reminderHour = 20
     @AppStorage(ReviewSettingsKeys.reminderMinute) private var reminderMinute = 0
@@ -387,6 +389,15 @@ struct SettingsView: View {
                     } label: {
                         Label("打开系统设置下载声音", systemImage: "gearshape")
                     }
+                }
+
+                Section("学习助手 Agent") {
+                    Toggle("启用学习助手", isOn: $agentEnabled)
+                    Toggle("导入后自动整理", isOn: $agentAutoOrganize)
+                        .disabled(!agentEnabled)
+                    Text("资料导入后自动分类、打标签、写摘要、生成知识卡草稿并建逐页知识地图；错题录入后主动问你当时怎么想的，提取手写过程，分析错因，给多解法，定位到你资料对应的那一页，并排进复习。自动结果都可改可删，不覆盖你已改的内容。整理和分析会调用 AI（资料走轻量模型省钱，错题走主模型看图）。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("每日复习") {

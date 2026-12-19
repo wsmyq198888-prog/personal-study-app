@@ -1,0 +1,960 @@
+import Foundation
+import GRDB
+import Combine
+
+// MARK: - 设置键
+
+enum AgentSettingsKeys {
+    static let enabled = "agent.enabled"
+    static let autoOrganize = "agent.autoOrganize"
+    static let briefing = "agent.briefing"
+    static let proactiveReminder = "agent.proactiveReminder"
+}
+
+extension UserDefaults {
+    var agentEnabled: Bool {
+        object(forKey: AgentSettingsKeys.enabled) == nil ? true : bool(forKey: AgentSettingsKeys.enabled)
+    }
+
+    var agentAutoOrganize: Bool {
+        object(forKey: AgentSettingsKeys.autoOrganize) == nil ? true : bool(forKey: AgentSettingsKeys.autoOrganize)
+    }
+}
+
+// MARK: - 数据模型
+
+struct AgentProfile: Codable {
+    var weakPoints: [String] = []
+    var errorReasonTop: [String] = []
+    var weakSubjects: [String] = []
+    var dueCount: Int = 0
+    var reviewedToday: Int = 0
+    var streak: Int = 0
+    var reviewCompletionText: String = ""
+    var rhythmText: String = ""
+    var summaryText: String = ""
+    var updatedAt: Date = Date()
+}
+
+struct AgentJob: Identifiable, Equatable {
+    var id: String
+    var kind: String
+    var targetId: String
+    var title: String
+    var statusText: String
+    var isRunning: Bool
+    var isFailed: Bool
+}
+
+
+enum AgentError: LocalizedError {
+    case noDatabase
+    case missingMaterial
+    case missingMistake
+    case noText
+    case parseFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noDatabase: return "数据库未就绪，稍后再试"
+        case .missingMaterial: return "没找到这份资料，可能已经被删了"
+        case .missingMistake: return "没找到这道错题，可能已经被删了"
+        case .noText: return "这份资料还没识别出文字，先识别或手动补充一下再整理"
+        case .parseFailed: return "AI 返回的内容我没读懂，稍后可以再试一次"
+        }
+    }
+}
+
+// MARK: - 通用工具
+
+private enum AgentJSON {
+    static func extractObject(from text: String) -> String? {
+        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else { return nil }
+        return String(text[start...end])
+    }
+}
+
+private struct FlexInt: Decodable {
+    let value: Int?
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) { value = i; return }
+        if let d = try? c.decode(Double.self) { value = Int(d); return }
+        if let s = try? c.decode(String.self), let i = Int(s.trimmingCharacters(in: .whitespaces)) { value = i; return }
+        value = nil
+    }
+}
+
+private struct CardDraft: Decodable {
+    var title: String?
+    var front: String?
+    var back: String?
+
+    private enum CodingKeys: String, CodingKey { case title, front, back }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try? c.decode(String.self, forKey: .title)
+        front = try? c.decode(String.self, forKey: .front)
+        back = try? c.decode(String.self, forKey: .back)
+    }
+}
+
+private struct PageDraft: Decodable {
+    var pageIndex: Int?
+    var knowledgePoints: [String]
+    var summary: String?
+    var examples: String?
+
+    private enum CodingKeys: String, CodingKey { case pageIndex, knowledgePoints, summary, examples }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let flex = try? c.decode(FlexInt.self, forKey: .pageIndex) {
+            pageIndex = flex.value
+        } else {
+            pageIndex = nil
+        }
+        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        summary = try? c.decode(String.self, forKey: .summary)
+        if let s = try? c.decode(String.self, forKey: .examples) {
+            examples = s
+        } else if let arr = try? c.decode([String].self, forKey: .examples) {
+            examples = arr.joined(separator: "\n")
+        } else {
+            examples = nil
+        }
+    }
+}
+
+private struct MaterialOrganizeDraft: Decodable {
+    var chapter: String?
+    var grade: String?
+    var tags: [String]
+    var knowledgePoints: [String]
+    var summary: String?
+    var cards: [CardDraft]
+    var pages: [PageDraft]
+
+    private enum CodingKeys: String, CodingKey {
+        case chapter, grade, tags, knowledgePoints, summary, cards, pages
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chapter = try? c.decode(String.self, forKey: .chapter)
+        grade = try? c.decode(String.self, forKey: .grade)
+        tags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        summary = try? c.decode(String.self, forKey: .summary)
+        cards = (try? c.decode([CardDraft].self, forKey: .cards)) ?? []
+        pages = (try? c.decode([PageDraft].self, forKey: .pages)) ?? []
+    }
+}
+
+private struct MethodDraft: Decodable {
+    var name: String?
+    var steps: String?
+
+    private enum CodingKeys: String, CodingKey { case name, steps }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try? c.decode(String.self, forKey: .name)
+        if let s = try? c.decode(String.self, forKey: .steps) {
+            steps = s
+        } else if let arr = try? c.decode([String].self, forKey: .steps) {
+            steps = arr.joined(separator: "\n")
+        } else {
+            steps = nil
+        }
+    }
+}
+
+private struct SourceRefDraft: Decodable {
+    var chunkId: String?
+    var knowledgePoint: String?
+
+    private enum CodingKeys: String, CodingKey { case chunkId, knowledgePoint }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        chunkId = try? c.decode(String.self, forKey: .chunkId)
+        knowledgePoint = try? c.decode(String.self, forKey: .knowledgePoint)
+    }
+}
+
+private struct MistakeAnalysisDraft: Decodable {
+    var questionText: String?
+    var myProcess: String?
+    var errorReason: String?
+    var knowledgePoints: [String]
+    var correctAnswer: String?
+    var explanation: String?
+    var methods: [MethodDraft]
+    var reflection: String?
+    var unclear: Bool
+    var sourceRefs: [SourceRefDraft]
+
+    private enum CodingKeys: String, CodingKey {
+        case questionText, myProcess, errorReason, knowledgePoints, correctAnswer
+        case explanation, methods, reflection, unclear, sourceRefs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        questionText = try? c.decode(String.self, forKey: .questionText)
+        myProcess = try? c.decode(String.self, forKey: .myProcess)
+        errorReason = try? c.decode(String.self, forKey: .errorReason)
+        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        correctAnswer = try? c.decode(String.self, forKey: .correctAnswer)
+        explanation = try? c.decode(String.self, forKey: .explanation)
+        methods = (try? c.decode([MethodDraft].self, forKey: .methods)) ?? []
+        reflection = try? c.decode(String.self, forKey: .reflection)
+        sourceRefs = (try? c.decode([SourceRefDraft].self, forKey: .sourceRefs)) ?? []
+
+        if let b = try? c.decode(Bool.self, forKey: .unclear) {
+            unclear = b
+        } else if let s = try? c.decode(String.self, forKey: .unclear) {
+            unclear = (s.lowercased() == "true")
+        } else {
+            unclear = false
+        }
+    }
+}
+
+// MARK: - AgentCenter
+
+@MainActor
+final class AgentCenter: ObservableObject {
+
+    static let shared = AgentCenter()
+
+    @Published var jobs: [AgentJob] = []
+    @Published var lastMessage: String = ""
+
+    private var tasks: [String: Task<Void, Never>] = [:]
+
+    private init() {}
+
+    // MARK: 排队
+
+    func enqueueMaterial(database: AppDatabase, materialId: String) {
+        if jobs.contains(where: { $0.kind == "material" && $0.targetId == materialId && $0.isRunning }) {
+            return
+        }
+
+        let jobId = UUID().uuidString
+        jobs.append(AgentJob(id: jobId, kind: "material", targetId: materialId,
+                             title: "资料整理", statusText: "排队中…", isRunning: true, isFailed: false))
+
+        guard UserDefaults.standard.agentEnabled else {
+            updateJob(jobId, statusText: "Agent 已关闭", running: false, failed: false)
+            lastMessage = "Agent 现在是关着的，资料先替你存好了，开了 Agent 再整理。"
+            return
+        }
+        guard UserDefaults.standard.agentAutoOrganize else {
+            updateJob(jobId, statusText: "自动整理已关闭", running: false, failed: false)
+            lastMessage = "自动整理关着呢，资料已保存，需要时在资料页手动点一下整理。"
+            return
+        }
+
+        let config = AIConfig.load()
+        guard config.isConfigured else {
+            let msg = "还没配置 AI 密钥，资料已保存，配置后可在资料页重新整理"
+            updateJob(jobId, statusText: msg, running: false, failed: true)
+            upsertTask(database: database, kind: "material", targetId: materialId,
+                       status: "failed", resultText: msg, userNote: "")
+            lastMessage = msg
+            return
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.runMaterialJob(jobId: jobId, database: database, materialId: materialId, config: config)
+            } catch is CancellationError {
+                self.updateJob(jobId, statusText: "已取消", running: false, failed: false)
+                self.upsertTask(database: database, kind: "material", targetId: materialId,
+                                status: "skipped", resultText: "已取消", userNote: "")
+            } catch {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.updateJob(jobId, statusText: msg, running: false, failed: true)
+                self.upsertTask(database: database, kind: "material", targetId: materialId,
+                                status: "failed", resultText: msg, userNote: "")
+                self.lastMessage = msg
+            }
+            self.tasks[jobId] = nil
+        }
+        tasks[jobId] = task
+    }
+
+    func enqueueMistakeAnalysis(database: AppDatabase, mistakeId: String, userNote: String) {
+        if jobs.contains(where: { $0.kind == "mistake" && $0.targetId == mistakeId && $0.isRunning }) {
+            return
+        }
+
+        let jobId = UUID().uuidString
+        jobs.append(AgentJob(id: jobId, kind: "mistake", targetId: mistakeId,
+                             title: "错题分析", statusText: "排队中…", isRunning: true, isFailed: false))
+
+        guard UserDefaults.standard.agentEnabled else {
+            updateJob(jobId, statusText: "Agent 已关闭", running: false, failed: false)
+            lastMessage = "Agent 现在是关着的，错题先存着，开了再分析。"
+            return
+        }
+
+        let config = AIConfig.load()
+        guard config.isConfigured else {
+            let msg = "还没配置 AI 密钥，错题已保存，配置后可在错题页重新分析"
+            updateJob(jobId, statusText: msg, running: false, failed: true)
+            upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                       status: "failed", resultText: msg, userNote: userNote)
+            lastMessage = msg
+            return
+        }
+
+        upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                   status: "running", resultText: "", userNote: userNote)
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.runMistakeJob(jobId: jobId, database: database, mistakeId: mistakeId,
+                                             userNote: userNote, config: config)
+            } catch is CancellationError {
+                self.updateJob(jobId, statusText: "已取消", running: false, failed: false)
+                self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                                status: "skipped", resultText: "已取消", userNote: userNote)
+            } catch {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                self.updateJob(jobId, statusText: msg, running: false, failed: true)
+                self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                                status: "failed", resultText: msg, userNote: userNote)
+                self.lastMessage = msg
+            }
+            self.tasks[jobId] = nil
+        }
+        tasks[jobId] = task
+    }
+
+    func cancelJob(_ id: String) {
+        guard let job = jobs.first(where: { $0.id == id }) else { return }
+        tasks[id]?.cancel()
+        tasks[id] = nil
+        updateJob(id, statusText: "已取消", running: false, failed: false)
+        if job.kind == "material" || job.kind == "mistake" {
+            _ = job
+        }
+    }
+
+    // MARK: - 资料整理实现
+
+    private func runMaterialJob(jobId: String, database: AppDatabase, materialId: String, config: AIConfig) async throws {
+        guard database.dbWriter != nil else { throw AgentError.noDatabase }
+
+        updateJob(jobId, statusText: "读取资料…")
+        let fetched: Material? = try database.agentRead { db in try Material.fetchOne(db, key: materialId) }
+        guard let material = fetched else { throw AgentError.missingMaterial }
+        if Task.isCancelled { throw CancellationError() }
+
+        let pages = database.fetchPages(materialId: materialId)
+        var pageBodies: [(page: MaterialPage, text: String)] = []
+        for page in pages {
+            let corrected = page.correctedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ocr = page.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = corrected.isEmpty ? ocr : corrected
+            if !body.isEmpty {
+                pageBodies.append((page, body))
+            }
+        }
+        guard !pageBodies.isEmpty else { throw AgentError.noText }
+
+        var combined = ""
+        for item in pageBodies {
+            combined += "\n【第\(item.page.pageIndex + 1)页】\n\(item.text)\n"
+        }
+        if combined.count > 6000 {
+            combined = String(combined.prefix(6000))
+        }
+
+        updateJob(jobId, statusText: "AI 正在整理 \(pageBodies.count) 页内容…")
+
+        let systemPrompt = """
+        你是一位细致的学习资料整理助手。请只输出一个 JSON 对象，不要输出任何解释，不要使用 markdown 代码块。
+        JSON 结构：
+        {"chapter":"","grade":"","tags":[],"knowledgePoints":[],"summary":"","cards":[{"title":"","front":"","back":""}],"pages":[{"pageIndex":0,"knowledgePoints":[],"summary":"","examples":""}]}
+        要求：
+        1. chapter 填章节名，判断不出就留空；grade 填年级，判断不出就留空。
+        2. tags 给 3-6 个主题标签；knowledgePoints 给学科知识点。
+        3. summary 是 200 字以内的摘要，说清这份资料讲了什么。
+        4. cards 最多 3 张复习卡片，front 是问题，back 是答案。
+        5. pages 按输入里的【第N页】逐页给出该页知识点、10-40 字小结和典型例题；pageIndex 从 0 开始，第 1 页对应 0。
+        """
+
+        let userPrompt = """
+        资料标题：\(material.title)
+        科目：\(material.subject.rawValue)
+        年级：\(material.grade)
+        现有章节：\(material.chapter)
+        页数：\(pages.count)
+
+        【逐页文本】
+        \(combined)
+        """
+
+        let messages: [AIChatMessage] = [
+            AIChatMessage(role: .system, text: systemPrompt),
+            AIChatMessage(role: .user, text: userPrompt)
+        ]
+
+        var buffer = ""
+        let stream = AIService.streamChat(config: config,
+                                         messages: messages,
+                                         purpose: "agent-tag-summary",
+                                         contextId: materialId,
+                                         useCache: true,
+                                         database: database,
+                                         maxTokens: 2000)
+        for try await event in stream {
+            if Task.isCancelled { throw CancellationError() }
+            switch event {
+            case .delta(let delta):
+                buffer += delta
+            case .finished:
+                break
+            }
+        }
+        if Task.isCancelled { throw CancellationError() }
+
+        updateJob(jobId, statusText: "写入章节、标签与页面索引…")
+
+        guard let jsonString = AgentJSON.extractObject(from: buffer),
+              let data = jsonString.data(using: .utf8) else {
+            throw AgentError.parseFailed
+        }
+        let draft = try JSONDecoder().decode(MaterialOrganizeDraft.self, from: data)
+
+        // 1. 更新资料
+        var updated = material
+        if updated.chapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let chapter = draft.chapter?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !chapter.isEmpty {
+            updated.chapter = chapter
+        }
+        if updated.grade.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let grade = draft.grade?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !grade.isEmpty {
+            updated.grade = grade
+        }
+
+        var mergedTags = updated.tags
+        var seenTags = Set(mergedTags.map { $0.lowercased() })
+        for raw in draft.tags + draft.knowledgePoints {
+            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tag.isEmpty else { continue }
+            let key = tag.lowercased()
+            if seenTags.contains(key) { continue }
+            seenTags.insert(key)
+            mergedTags.append(tag)
+        }
+        updated.tagsJSON = Self.encodeStringArray(mergedTags)
+
+        if updated.agentSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let summary = draft.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty {
+            updated.agentSummary = summary
+        }
+        updated.agentOrganizedAt = Date()
+        try database.updateMaterial(updated)
+
+        // 2. 逐页索引
+        var pageByIndex: [Int: MaterialPage] = [:]
+        for page in pages where pageByIndex[page.pageIndex] == nil {
+            pageByIndex[page.pageIndex] = page
+        }
+
+        var indexRecords: [AgentPageIndex] = []
+        for pageDraft in draft.pages {
+            guard let index = pageDraft.pageIndex, let realPage = pageByIndex[index] else { continue }
+            let record = AgentPageIndex(
+                id: "\(materialId)-\(realPage.id)",
+                materialId: materialId,
+                pageId: realPage.id,
+                pageIndex: realPage.pageIndex,
+                knowledgePointsJSON: Self.encodeStringArray(pageDraft.knowledgePoints),
+                summary: pageDraft.summary ?? "",
+                examplesText: pageDraft.examples ?? "",
+                updatedAt: Date()
+            )
+            indexRecords.append(record)
+        }
+
+        try database.agentWrite { db in
+            try db.execute(sql: "DELETE FROM agent_page_index WHERE materialId = ?", arguments: [materialId])
+            for record in indexRecords {
+                try record.insert(db)
+            }
+        }
+
+        if Task.isCancelled { throw CancellationError() }
+
+        // 3. 知识卡
+        updateJob(jobId, statusText: "生成知识卡…")
+        let existingCards: [KnowledgeCard] = (try? database.agentRead { db -> [KnowledgeCard] in try KnowledgeCard.fetchAll(db) }) ?? []
+        var existingTitles = Set(existingCards.filter { $0.sourceMaterialId == materialId }.map { $0.title })
+
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        var createdCount = 0
+
+        for cardDraft in draft.cards.prefix(3) {
+            if Task.isCancelled { throw CancellationError() }
+            let title = cardDraft.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let front = (cardDraft.front ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let back = (cardDraft.back ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !front.isEmpty, !back.isEmpty else { continue }
+            if existingTitles.contains(title) { continue }
+
+            var card = KnowledgeCard(
+                id: UUID().uuidString,
+                subjectRaw: material.subjectRaw,
+                title: title,
+                front: front,
+                back: back + "\n\n— Agent 自动整理草稿，可改可删",
+                knowledgePointsJSON: Self.encodeStringArray(draft.knowledgePoints),
+                sourceMaterialId: materialId,
+                sourcePageId: nil,
+                sourceMistakeId: nil
+            )
+            card.nextReviewDate = tomorrow
+            do {
+                try database.saveKnowledgeCard(card)
+                existingTitles.insert(title)
+                createdCount += 1
+            } catch {
+                continue
+            }
+        }
+
+        let summaryText = draft.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        upsertTask(database: database, kind: "material", targetId: materialId,
+                   status: "done", resultText: summaryText, userNote: "")
+        updateJob(jobId, statusText: "已整理完成", running: false, failed: false)
+        database.bumpDataVersion()
+
+        var parts: [String] = ["《\(material.title)》整理好了"]
+        if !draft.knowledgePoints.isEmpty {
+            parts.append("知识点：\(draft.knowledgePoints.prefix(3).joined(separator: "、"))")
+        }
+        if createdCount > 0 {
+            parts.append("顺手出了 \(createdCount) 张卡片，明天开始复习")
+        }
+        lastMessage = parts.joined(separator: "，")
+    }
+
+    // MARK: - 错题分析实现
+
+    private func runMistakeJob(jobId: String, database: AppDatabase, mistakeId: String,
+                               userNote: String, config: AIConfig) async throws {
+        guard database.dbWriter != nil else { throw AgentError.noDatabase }
+
+        updateJob(jobId, statusText: "读取错题…")
+        guard let mistake = database.fetchMistake(id: mistakeId) else { throw AgentError.missingMistake }
+        if Task.isCancelled { throw CancellationError() }
+
+        var fileName = mistake.imagePath
+        if fileName.isEmpty { fileName = mistake.cleanImagePath }
+        var imageData: Data?
+        if !fileName.isEmpty {
+            imageData = ImageStore.loadData(fileName: fileName)
+        }
+
+        updateJob(jobId, statusText: "翻你的资料找对应页…")
+
+        var queryParts: [String] = []
+        let questionText = mistake.questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !questionText.isEmpty { queryParts.append(questionText) }
+        queryParts.append(contentsOf: mistake.knowledgePoints)
+        if mistake.knowledgePoints.isEmpty {
+            queryParts.append(mistake.subject.rawValue)
+        }
+        let query = queryParts.joined(separator: " ")
+        let chunks = database.retrieveMaterialChunks(query: query,
+                                                     subject: mistake.subject,
+                                                     materialId: nil,
+                                                     limit: 4)
+
+        var chunkSection = ""
+        if chunks.isEmpty {
+            chunkSection = "（本次没有在你的资料里检索到相关页面，讲解时不要编造出处，可以直说资料里没找到对应页。）"
+        } else {
+            var lines: [String] = []
+            for chunk in chunks {
+                lines.append("[\(chunk.id)]《\(chunk.materialTitle)》第\(chunk.pageNumber)页\n\(chunk.text)")
+            }
+            chunkSection = lines.joined(separator: "\n\n")
+        }
+
+        let systemPrompt = """
+        你是一位耐心的中学老师，正在帮学生复盘一道错题。请只输出一个 JSON 对象，不要输出任何解释，不要使用 markdown 代码块。
+        JSON 结构：
+        {"questionText":"","myProcess":"","errorReason":"六类之一","knowledgePoints":[],"correctAnswer":"","explanation":"","methods":[{"name":"常规解法","steps":""},{"name":"巧解/另一种角度","steps":""}],"reflection":"","unclear":false,"sourceRefs":[{"chunkId":"S1","knowledgePoint":""}]}
+        要求：
+        1. 先读图片里的题干、选项、学生的笔迹和解题过程，提取到 questionText 和 myProcess。看不清的地方直接标不清楚，并把 unclear 设为 true，绝对不要编造题目内容。
+        2. errorReason 只能是这六个之一：概念不清、知识遗忘、计算失误、审题不仔细、方法缺失、其他。
+        3. knowledgePoints 给 1-4 个知识点。
+        4. explanation 讲清正确思路，必须包含验算步骤；公式用 LaTeX（$...$ 或 $$...$$）。
+        5. methods 至少给两种解法，steps 换行分步写清楚。
+        6. reflection 写一句针对这次的具体提醒，不要空泛。
+        7. 如果提供了资料片段，讲解时结合对应页内容，并在相关句子末尾用 [S1] 这样的标记注明出处；sourceRefs 里只填真正用到的 chunkId 和对应知识点。资料片段和本题无关就不要硬扯，也不要编造出处。
+        """
+
+        var userPrompt = """
+        【学生背景】
+        - 科目：\(mistake.subject.rawValue)
+        - 年级：\(mistake.grade)
+        - 章节：\(mistake.chapter)
+        - 学生口述当时的想法 / 卡住的地方：\(userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "（没写）" : userNote)
+        - 当前错因标记：\(mistake.errorReason.rawValue)
+        - 已有知识点：\(mistake.knowledgePoints.isEmpty ? "（暂无）" : mistake.knowledgePoints.joined(separator: "、"))
+
+        【资料片段】
+        \(chunkSection)
+
+        【当前题目文本（可能为空）】
+        \(questionText.isEmpty ? "（暂无，请看图片）" : questionText)
+        """
+
+        if userNote.count > 2000 {
+            userPrompt = String(userPrompt.prefix(20000))
+        }
+
+        let messages: [AIChatMessage] = [
+            AIChatMessage(role: .system, text: systemPrompt),
+            AIChatMessage(role: .user, text: userPrompt, imageData: imageData)
+        ]
+
+        updateJob(jobId, statusText: "AI 正在分析这道题…")
+
+        var buffer = ""
+        let stream = AIService.streamChat(config: config,
+                                         messages: messages,
+                                         purpose: "agent-mistake-analysis",
+                                         contextId: mistakeId,
+                                         useCache: false,
+                                         database: database,
+                                         maxTokens: 3000,
+                                         forceStrongModel: true)
+        for try await event in stream {
+            if Task.isCancelled { throw CancellationError() }
+            switch event {
+            case .delta(let delta):
+                buffer += delta
+            case .finished:
+                break
+            }
+        }
+        if Task.isCancelled { throw CancellationError() }
+
+        guard let jsonString = AgentJSON.extractObject(from: buffer),
+              let data = jsonString.data(using: .utf8) else {
+            throw AgentError.parseFailed
+        }
+        let draft = try JSONDecoder().decode(MistakeAnalysisDraft.self, from: data)
+
+        updateJob(jobId, statusText: "写回错题本…")
+
+        var updated = mistake
+        let isUnclear = draft.unclear
+
+        if updated.questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let q = draft.questionText?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            updated.questionText = q
+        }
+        if updated.myProcessText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let p = draft.myProcess?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            updated.myProcessText = p
+        }
+        if !isUnclear,
+           updated.correctAnswer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let c = draft.correctAnswer?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            updated.correctAnswer = c
+        }
+
+        if let raw = draft.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let reason = ErrorReason(rawValue: raw) {
+            let hasNote = !userNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if updated.errorReason == .other || hasNote {
+                updated.errorReasonRaw = reason.rawValue
+            }
+        }
+
+        if !draft.knowledgePoints.isEmpty {
+            var current = (try? JSONDecoder().decode([String].self, from: Data(updated.knowledgePointsJSON.utf8))) ?? []
+            var seen = Set(current.map { $0.lowercased() })
+            for raw in draft.knowledgePoints {
+                let point = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !point.isEmpty else { continue }
+                let key = point.lowercased()
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                current.append(point)
+            }
+            updated.knowledgePointsJSON = Self.encodeStringArray(current)
+        }
+
+        if !isUnclear, let explanation = draft.explanation?.trimmingCharacters(in: .whitespacesAndNewlines), !explanation.isEmpty {
+            let marker = "【Agent 分析 · AI 生成】"
+            let existing = updated.explanationText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existing.isEmpty {
+                updated.explanationText = marker + "\n" + explanation
+            } else if !updated.explanationText.contains(marker) {
+                updated.explanationText += "\n\n———\n" + marker + "\n" + explanation
+            }
+        }
+
+        if !isUnclear, !draft.methods.isEmpty {
+            var block = "【多解法 · AI 生成】\n"
+            for method in draft.methods {
+                let name = method.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let steps = method.steps?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !name.isEmpty || !steps.isEmpty else { continue }
+                block += "## \(name.isEmpty ? "解法" : name)\n\(steps)\n\n"
+            }
+            let trimmed = block.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > "【多解法 · AI 生成】".count {
+                updated.solutionMethodsText = trimmed
+            }
+        }
+
+        if updated.reflection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let reflection = draft.reflection?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !reflection.isEmpty, !isUnclear {
+            updated.reflection = reflection
+        }
+
+        if !isUnclear, !draft.sourceRefs.isEmpty {
+            var refs = (try? JSONDecoder().decode([AgentSourceRef].self, from: Data(updated.agentSourceRefsJSON.utf8))) ?? []
+            var seenKeys = Set(refs.map { $0.id })
+            for sourceRef in draft.sourceRefs {
+                guard let chunkId = sourceRef.chunkId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let chunk = chunks.first(where: { $0.id == chunkId }) else { continue }
+                let ref = AgentSourceRef(materialId: chunk.materialId,
+                                         materialTitle: chunk.materialTitle,
+                                         pageId: chunk.pageId,
+                                         pageIndex: max(0, chunk.pageNumber - 1),
+                                         knowledgePoint: sourceRef.knowledgePoint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                if seenKeys.contains(ref.id) { continue }
+                seenKeys.insert(ref.id)
+                refs.append(ref)
+            }
+            if let encoded = try? JSONEncoder().encode(refs),
+               let json = String(data: encoded, encoding: .utf8) {
+                updated.agentSourceRefsJSON = json
+            }
+        }
+
+        updated.agentAnalyzedAt = Date()
+        if updated.reviewCount == 0 {
+            updated.intervalDays = 1
+            updated.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+        }
+
+        try database.updateMistake(updated)
+        _ = refreshProfile(database: database)
+        database.bumpDataVersion()
+
+        upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                   status: "done", resultText: isUnclear ? "unclear" : (draft.explanation ?? ""), userNote: userNote)
+        updateJob(jobId, statusText: isUnclear ? "看不太清，需要重拍" : "分析完成",
+                  running: false, failed: false)
+
+        if isUnclear {
+            lastMessage = "这道题图片有几处看不清，我不敢乱写。麻烦重拍一张清楚的，题目和你的解题过程都要拍到。"
+        } else {
+            var parts: [String] = ["这道题分析完了"]
+            if let reason = draft.errorReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               ErrorReason(rawValue: reason) != nil {
+                parts.append("错因看起来是「\(reason)」")
+            }
+            if !draft.knowledgePoints.isEmpty {
+                parts.append("知识点：\(draft.knowledgePoints.prefix(3).joined(separator: "、"))")
+            }
+            if !chunks.isEmpty && !draft.sourceRefs.isEmpty {
+                parts.append("讲解里标了 [S1] 这类来源，对着资料看更直观")
+            } else if chunks.isEmpty {
+                parts.append("你资料里没找到对应页，我按通用思路讲的")
+            }
+            lastMessage = parts.joined(separator: "，")
+        }
+    }
+
+    // MARK: - Profile
+
+    @discardableResult
+    func refreshProfile(database: AppDatabase) -> AgentProfile {
+        var profile = AgentProfile()
+        let stats = database.knowledgePointStats(subject: nil)
+
+        let sortedWeak = stats.sorted {
+            if $0.weaknessScore == $1.weaknessScore { return $0.mistakeCount > $1.mistakeCount }
+            return $0.weaknessScore > $1.weaknessScore
+        }
+        profile.weakPoints = sortedWeak.prefix(5).map { $0.name }
+
+        let mistakes: [Mistake] = (try? database.agentRead { db -> [Mistake] in try Mistake.fetchAll(db) }) ?? []
+
+        var reasonCounts: [String: Int] = [:]
+        for mistake in mistakes {
+            let key = ErrorReason(rawValue: mistake.errorReasonRaw)?.rawValue ?? mistake.errorReasonRaw
+            guard !key.isEmpty else { continue }
+            reasonCounts[key, default: 0] += 1
+        }
+        profile.errorReasonTop = reasonCounts.sorted { $0.value > $1.value }.prefix(3).map { $0.key }
+
+        var subjectNotMastered: [String: Int] = [:]
+        for stat in stats {
+            subjectNotMastered[stat.subjectRaw, default: 0] += stat.notMasteredCount
+        }
+        profile.weakSubjects = subjectNotMastered
+            .filter { $0.value > 0 }
+            .sorted { $0.value > $1.value }
+            .prefix(3)
+            .map { $0.key }
+
+        profile.dueCount = database.dueMistakes().count
+        profile.streak = database.streakDays()
+
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: Date())
+        profile.reviewedToday = mistakes.filter { mistake in
+            guard let date = mistake.lastReviewDate else { return false }
+            return date >= startOfToday
+        }.count
+
+        if profile.dueCount == 0 {
+            profile.reviewCompletionText = "今天到期的都清完了"
+        } else {
+            profile.reviewCompletionText = "今天还有 \(profile.dueCount) 道到期没复习"
+        }
+
+        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+        let lastSeven = mistakes.filter { ($0.lastReviewDate ?? .distantPast) >= sevenDaysAgo }.count
+        if lastSeven == 0 {
+            profile.rhythmText = "最近七天一次都没复习，节奏有点断了"
+        } else if lastSeven < 5 {
+            profile.rhythmText = "最近七天复习了 \(lastSeven) 次，节奏偏松"
+        } else {
+            profile.rhythmText = "最近七天复习了 \(lastSeven) 次，节奏挺稳"
+        }
+
+        var sentences: [String] = []
+        if let topReason = profile.errorReasonTop.first {
+            sentences.append("错题里「\(topReason)」出现最多")
+        }
+        if !profile.weakPoints.isEmpty {
+            sentences.append("最该盯的是 \(profile.weakPoints.prefix(3).joined(separator: "、"))")
+        }
+        if !profile.weakSubjects.isEmpty {
+            sentences.append("\(profile.weakSubjects.joined(separator: "、"))还没吃透")
+        }
+        sentences.append(profile.reviewCompletionText)
+        sentences.append(profile.rhythmText)
+        profile.summaryText = "我扫了眼你最近的记录：" + sentences.joined(separator: "；") + "。别攒着，一天消化一点就够。"
+        profile.updatedAt = Date()
+
+        if database.dbWriter != nil,
+           let encoded = try? JSONEncoder().encode(profile),
+           let json = String(data: encoded, encoding: .utf8) {
+            try? database.agentWrite { db in
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO agent_profile (id, profileJSON, summaryText, updatedAt) VALUES (?, ?, ?, ?)",
+                    arguments: ["main", json, profile.summaryText, profile.updatedAt]
+                )
+            }
+        }
+
+        return profile
+    }
+
+    func profileContext(database: AppDatabase) -> String {
+        var summary = ""
+        if let fetched = try? database.agentRead({ db in
+            try Row.fetchOne(db, sql: "SELECT summaryText FROM agent_profile WHERE id = 'main'")
+        }), let row = fetched {
+            summary = (row["summaryText"] as? String) ?? ""
+        }
+        if summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            summary = refreshProfile(database: database).summaryText
+        }
+
+        var lines: [String] = []
+        lines.append("【贴身学习助手掌握的情况】")
+        lines.append(summary)
+        lines.append("")
+        lines.append("讲题时请照顾上面这些薄弱点：多回扣对应知识点，别用学生还没学过的方法，能举个他已经错过的例子更好；语气像坐在旁边帮他，不要居高临下地说教。")
+        return lines.joined(separator: "\n")
+    }
+
+    // MARK: - agent_tasks
+
+    func pendingAskCount(database: AppDatabase) -> Int {
+        let count = try? database.agentRead { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM agent_tasks WHERE status = 'asking'")
+        }
+        return (count ?? 0) ?? 0
+    }
+
+    func markAsking(database: AppDatabase, mistakeId: String) {
+        upsertTask(database: database, kind: "mistake", targetId: mistakeId,
+                   status: "asking", resultText: "", userNote: "")
+    }
+
+    // MARK: - 内部工具
+
+    private func updateJob(_ id: String, statusText: String? = nil, running: Bool? = nil, failed: Bool? = nil) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        if let statusText { jobs[index].statusText = statusText }
+        if let running { jobs[index].isRunning = running }
+        if let failed { jobs[index].isFailed = failed }
+    }
+
+    private func upsertTask(database: AppDatabase, kind: String, targetId: String,
+                            status: String, resultText: String, userNote: String) {
+        let taskId = "\(kind)-\(targetId)"
+        let now = Date()
+        try? database.agentWrite { db in
+            let existingCreated = try Date.fetchOne(
+                db,
+                sql: "SELECT createdAt FROM agent_tasks WHERE id = ?",
+                arguments: [taskId]
+            )
+            try db.execute(
+                sql: """
+                INSERT OR REPLACE INTO agent_tasks
+                (id, kind, targetId, status, userNote, resultText, createdAt, updatedAt)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [taskId, kind, targetId, status, userNote, resultText,
+                            existingCreated ?? now, now]
+            )
+        }
+    }
+
+    private static func encodeStringArray(_ values: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(values),
+              let json = String(data: data, encoding: .utf8) else { return "[]" }
+        return json
+    }
+}
+extension AppDatabase {
+    /// 同步读（在同步函数内调用 GRDB，避免 async 上下文误选异步重载）
+    func agentRead<T>(_ block: (Database) throws -> T) throws -> T {
+        guard let dbWriter else { throw AgentError.noDatabase }
+        return try dbWriter.read(block)
+    }
+    func agentWrite<T>(_ block: (Database) throws -> T) throws -> T {
+        guard let dbWriter else { throw AgentError.noDatabase }
+        return try dbWriter.write(block)
+    }
+}

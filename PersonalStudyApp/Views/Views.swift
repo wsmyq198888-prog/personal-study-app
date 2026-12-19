@@ -97,6 +97,9 @@ struct TodayView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
+                        AgentStatusCard()
+                        AgentProfileCard()
+
                         GlassCard(
                             radius: 28,
                             padding: 20,

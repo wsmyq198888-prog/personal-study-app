@@ -1183,6 +1183,7 @@ struct AskAIView: View {
             prompt += "\n1. 凡依据上面片段得出的内容，在句末标注对应编号，如 [S1]；只能引用上面出现过的编号，禁止编造编号、资料名和页码。"
             prompt += "\n2. 片段里没有的内容，先明说「资料中没有找到」，再补充讲解并标注「AI 补充」。"
             prompt += "\n3. 不要复述片段原文大段内容，用自己的话讲清。"
+            prompt += "\n\n" + AgentCenter.shared.profileContext(database: database)
             return prompt
         }
 
@@ -1215,6 +1216,7 @@ struct AskAIView: View {
                                       subject: selectedSubject,
                                       materialTitle: title,
                                       materialContext: context)
+            + "\n\n" + AgentCenter.shared.profileContext(database: database)
     }
 
     // MARK: - Citations & Cards

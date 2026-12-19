@@ -445,6 +445,8 @@ struct MaterialImportView: View {
             }
             try database.saveMaterial(material, pages: materialPages)
             database.bumpDataVersion()
+            // Agent 自动整理：分类/标签/摘要/知识卡草稿/逐页知识地图（后台，可取消）
+            AgentCenter.shared.enqueueMaterial(database: database, materialId: material.id)
             onSaved()
             dismiss()
         } catch {
@@ -525,9 +527,11 @@ struct MaterialDetailView: View {
     @State private var zoomImage: UIImage?
     @State private var errorMessage: String?
 
-    init(materialId: String, initialMaterial: Material) {
+    init(materialId: String, initialMaterial: Material, initialPageIndex: Int = 0) {
         self.materialId = materialId
         _material = State(initialValue: initialMaterial)
+        _selectedPage = State(initialValue: max(0, initialPageIndex))
+        _mode = State(initialValue: 0)
     }
 
     private var currentPage: MaterialPage? {
