@@ -14,6 +14,8 @@ struct AIConfig {
     var lightModel: String
     var lightAPIKey: String
     var streaming: Bool
+    var autoRouting: Bool = true
+    var monthlyBudgetCredits: Int = 0
 
     static func load() -> AIConfig {
         let defaults = UserDefaults.standard
@@ -30,13 +32,17 @@ struct AIConfig {
         let lightAPIKey = (KeychainHelper.read(for: AISettingsKeys.lightAPIKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let streaming = defaults.object(forKey: AISettingsKeys.streaming) as? Bool ?? true
+        let autoRouting = defaults.object(forKey: AISettingsKeys.autoRouting) as? Bool ?? true
+        let monthlyBudget = defaults.integer(forKey: AISettingsKeys.monthlyBudgetCredits)
         return AIConfig(
             baseURL: baseURL,
             apiKey: apiKey,
             model: model,
             lightModel: lightModel,
             lightAPIKey: lightAPIKey,
-            streaming: streaming
+            streaming: streaming,
+            autoRouting: autoRouting,
+            monthlyBudgetCredits: monthlyBudget
         )
     }
 
@@ -61,6 +67,11 @@ struct AIUsageInfo: Equatable {
     var promptTokens: Int
     var completionTokens: Int
     var estimated: Bool
+    /// 供应商提示缓存命中 token（B.AI usage.prompt_tokens_details.cached_tokens，
+    /// 2026-12-19 实测透传：相同前缀第二轮 5654/5658 命中）
+    var cachedTokens: Int = 0
+    /// 实际回答的模型（自动路由/降级后可能与设置的主模型不同）
+    var modelName: String = ""
 }
 
 enum AIStreamEvent {
@@ -74,6 +85,8 @@ enum AIError: LocalizedError {
     case http(status: Int, message: String)
     case network(String)
     case emptyResponse
+    case budgetExceeded(spent: Int, budget: Int)
+    case circuitOpen
 
     var errorDescription: String? {
         switch self {
@@ -87,6 +100,10 @@ enum AIError: LocalizedError {
             return message
         case .emptyResponse:
             return "AI 返回内容为空"
+        case .budgetExceeded(let spent, let budget):
+            return "本月 AI 预算已用完（估算已花 \(spent) / 预算 \(budget) 积分）。可在设置里调高月预算，或等下月再用。"
+        case .circuitOpen:
+            return "AI 接口连续失败，已暂停一分钟防烧额度。请检查网络和密钥，稍后再试。"
         }
     }
 }
@@ -183,6 +200,8 @@ enum AIService {
         AIModelPreset(name: "deepseek-v4-pro", inputPrice: 0.66, outputPrice: 1.98, note: "闲时价，忙时 1.32/3.96"),
     ]
 
+    // Prompt 前缀稳定化：固定文案逐字不变放最前，科目/模式/资料等变量后置，
+    // 命中供应商提示缓存（B.AI 实测 cached_tokens 透传，命中输入约一折）。
     static func systemPrompt(mode: AIMode, subject: Subject?, materialTitle: String?, materialContext: String?) -> String {
         var lines: [String] = []
         lines.append("你是 Sage，高中学习助手。核心是高中六科（语文、数学、英语、物理、化学、生物）讲题与学习辅导，不用大学方法替代。")
@@ -192,14 +211,14 @@ enum AIService {
         lines.append("图片看不清或信息不足时，明确说“图片看不清，请重新拍一张清晰的”，并指出缺什么，绝不瞎编题目条件。")
         lines.append("计算题最后给出验算。")
         lines.append("不编造资料出处。")
-        if let subject = subject {
-            lines.append("当前科目：\(subject.rawValue)。")
-        }
         switch mode {
         case .guide:
             lines.append("引导模式：先用一两句点出考点和思路方向，提一个引导问题让学生先想，给分步提示，不直接给出最终答案。学生追问或说没懂时再逐步展开。")
         case .direct:
             lines.append("直接答案模式：直接给完整解答步骤和答案，关键步骤讲清为什么。")
+        }
+        if let subject = subject {
+            lines.append("当前科目：\(subject.rawValue)。")
         }
         if let context = materialContext, !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let truncated = String(context.prefix(6000))
@@ -264,6 +283,138 @@ enum AIService {
         }
     }
 
+    // MARK: - API 层改进：路由 / 去重限并发 / 重试降级熔断 / 预算
+
+    /// 轻量配置：简单任务走便宜模型。未设轻量模型时默认 claude-haiku-5.5。
+    static func lightConfig(from config: AIConfig) -> AIConfig {
+        var c = config
+        let light = config.lightModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        c.model = light.isEmpty ? "claude-haiku-5.5" : light
+        let lightKey = config.lightAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lightKey.isEmpty { c.apiKey = lightKey }
+        return c
+    }
+
+    /// 规则模型路由：简单任务（打标签/标题/摘要/检索扩展/网课推荐/短问答）
+    /// 走轻量模型；带图、资料问答、举一反三、试卷切题走主模型；
+    /// forceStrong（用户点「没懂」）直接升级主模型。设置可关自动路由。
+    static func routedConfig(
+        _ config: AIConfig,
+        purpose: String,
+        messages: [AIChatMessage],
+        forceStrong: Bool
+    ) -> AIConfig {
+        guard config.autoRouting, !forceStrong else { return config }
+        if messages.contains(where: { $0.imageData != nil }) { return config }
+        let simplePurposes = ["semantic-expansion", "网课推荐"]
+        if simplePurposes.contains(purpose)
+            || purpose.contains("tag") || purpose.contains("title")
+            || purpose.contains("summary") || purpose.contains("expansion") {
+            return lightConfig(from: config)
+        }
+        if purpose == "ask" {
+            let lastUser = messages.last(where: { $0.role == .user })?.text ?? ""
+            if lastUser.count <= 60 && messages.count <= 3 {
+                return lightConfig(from: config)
+            }
+        }
+        return config
+    }
+
+    /// 按价格表估算一次调用花费（积分）。缓存命中输入按一折估算；
+    /// 价格表外的模型返回 nil（不瞎估）。
+    static func estimatedCostCredits(model: String, usage: AIUsageInfo) -> Int? {
+        guard let preset = (mainModelPresets + lightModelPresets).first(where: { $0.name == model }) else {
+            return nil
+        }
+        let cached = min(usage.cachedTokens, usage.promptTokens)
+        let freshInput = usage.promptTokens - cached
+        // 美元/百万token × token = 积分（1 美元 = 100 万 credits）
+        let cost = Double(freshInput) * preset.inputPrice
+            + Double(cached) * preset.inputPrice * 0.1
+            + Double(usage.completionTokens) * preset.outputPrice
+        return Int(cost.rounded())
+    }
+
+    // 请求去重：相同请求进行中时，后来者等它完成直接复用结果，不重复计费
+    private final class InFlightBox {
+        var text = ""
+        var done = false
+        var failed = false
+    }
+    private static var inFlight: [String: InFlightBox] = [:]
+    private static let inFlightLock = NSLock()
+
+    // 限并发：同时最多 2 个网络请求（语音讲题豁免，保反应速度）
+    private static var activeRequests = 0
+    private static let activeLock = NSLock()
+
+    private static func acquireSlot(exempt: Bool) async throws {
+        if exempt { return }
+        while true {
+            try Task.checkCancellation()
+            activeLock.lock()
+            if activeRequests < 2 {
+                activeRequests += 1
+                activeLock.unlock()
+                return
+            }
+            activeLock.unlock()
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+    }
+
+    private static func releaseSlot(exempt: Bool) {
+        if exempt { return }
+        activeLock.lock()
+        activeRequests = max(0, activeRequests - 1)
+        activeLock.unlock()
+    }
+
+    // 熔断：连续最终失败 3 次后暂停 60 秒，防连环重试烧额度
+    private static var consecutiveFailures = 0
+    private static var circuitOpenUntil: Date?
+    private static let circuitLock = NSLock()
+
+    private static func checkCircuit() throws {
+        circuitLock.lock()
+        defer { circuitLock.unlock() }
+        if let until = circuitOpenUntil, Date() < until {
+            throw AIError.circuitOpen
+        }
+    }
+
+    private static func recordOutcome(success: Bool) {
+        circuitLock.lock()
+        defer { circuitLock.unlock() }
+        if success {
+            consecutiveFailures = 0
+            circuitOpenUntil = nil
+        } else {
+            consecutiveFailures += 1
+            if consecutiveFailures >= 3 {
+                circuitOpenUntil = Date().addingTimeInterval(60)
+                consecutiveFailures = 0
+            }
+        }
+    }
+
+    private static func isRetryable(_ error: Error) -> Bool {
+        if let aiError = error as? AIError {
+            switch aiError {
+            case .http(let status, _):
+                return status == 429 || status >= 500
+            case .network:
+                return true
+            case .emptyResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
     static func streamChat(
         config: AIConfig,
         messages: [AIChatMessage],
@@ -272,17 +423,23 @@ enum AIService {
         useCache: Bool,
         database: AppDatabase,
         maxTokens: Int = 4000,
-        requestTimeout: TimeInterval = 120
+        requestTimeout: TimeInterval = 120,
+        forceStrongModel: Bool = false
     ) -> AsyncThrowingStream<AIStreamEvent, Error> {
         let dbBox = AISendableBox(database)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 let database = dbBox.value
+                var slotHeld = false
+                var inFlightKey: String?
                 do {
                     guard config.isConfigured else { throw AIError.notConfigured }
 
-                    let cacheKey = computeCacheKey(config: config, messages: messages, purpose: purpose, contextId: contextId)
+                    // ① 规则模型路由（没懂升级走 forceStrongModel）
+                    let routed = routedConfig(config, purpose: purpose, messages: messages, forceStrong: forceStrongModel)
+                    let cacheKey = computeCacheKey(config: routed, messages: messages, purpose: purpose, contextId: contextId)
 
+                    // ⑤ 本地缓存命中（含同图 hash 复用：cacheKey 含图片 hash）
                     if useCache, let hit = database.aiCacheLookup(cacheKey: cacheKey) {
                         if let dbWriter = database.dbWriter {
                             try? await dbWriter.write { db in
@@ -291,7 +448,7 @@ enum AIService {
                             }
                         }
                         database.aiLogUsage(
-                            model: config.model,
+                            model: routed.model,
                             purpose: purpose,
                             success: true,
                             cacheHit: true,
@@ -304,95 +461,110 @@ enum AIService {
                         return
                     }
 
-                    let url = try endpointURL(from: config.baseURL)
-                    let requestBody = try makeRequestBody(
-                        model: config.model,
-                        messages: messages,
-                        streaming: config.streaming,
-                        maxTokens: maxTokens
-                    )
-                    var request = URLRequest(url: url)
-                    request.httpMethod = "POST"
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-                    request.timeoutInterval = requestTimeout
-                    request.httpBody = try JSONSerialization.data(withJSONObject: requestBody, options: [])
-
-                    var fullText = ""
-                    var usage: AIUsageInfo?
-
-                    if config.streaming {
-                        let (bytes, response) = try await session.bytes(for: request)
-                        guard let http = response as? HTTPURLResponse else {
-                            throw AIError.network("无效的服务器响应")
-                        }
-                        if http.statusCode != 200 {
-                            var errorData = Data()
-                            for try await byte in bytes {
-                                errorData.append(byte)
-                                if errorData.count > 4096 { break }
+                    // ⑤ 请求去重：相同请求正在跑就等它，复用结果不重复计费
+                    if useCache {
+                        inFlightLock.lock()
+                        if let existing = inFlight[cacheKey] {
+                            inFlightLock.unlock()
+                            while true {
+                                try Task.checkCancellation()
+                                inFlightLock.lock()
+                                let done = existing.done
+                                let failed = existing.failed
+                                let text = existing.text
+                                inFlightLock.unlock()
+                                if done {
+                                    if !failed && !text.isEmpty {
+                                        continuation.yield(.delta(text))
+                                        continuation.yield(.finished(usage: nil, cached: true))
+                                        continuation.finish()
+                                        return
+                                    }
+                                    break
+                                }
+                                try await Task.sleep(nanoseconds: 200_000_000)
                             }
-                            let message = parseErrorMessage(data: errorData, status: http.statusCode)
-                            throw AIError.http(status: http.statusCode, message: message)
-                        }
-
-                        for try await line in bytes.lines {
-                            try Task.checkCancellation()
-                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard trimmed.hasPrefix("data:") else { continue }
-                            let dataStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                            if dataStr == "[DONE]" { break }
-                            guard let data = dataStr.data(using: .utf8),
-                                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                                continue
-                            }
-
-                            if let u = obj["usage"] as? [String: Any] {
-                                usage = parseUsage(u)
-                            }
-
-                            if let choices = obj["choices"] as? [[String: Any]],
-                               let first = choices.first,
-                               let delta = first["delta"] as? [String: Any],
-                               let content = delta["content"] as? String,
-                               !content.isEmpty {
-                                fullText += content
-                                // 审计修复：响应总长度上限，防异常服务端耗尽内存
-                                if fullText.count > 200_000 { throw AIError.emptyResponse }
-                                continuation.yield(.delta(content))
-                            }
-                        }
-                    } else {
-                        let (data, response) = try await session.data(for: request)
-                        try validateHTTP(response: response, data: data)
-                        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let choices = json["choices"] as? [[String: Any]],
-                              let first = choices.first,
-                              let message = first["message"] as? [String: Any],
-                              let content = message["content"] as? String else {
-                            throw AIError.emptyResponse
-                        }
-                        fullText = content
-                        if let u = json["usage"] as? [String: Any] {
-                            usage = parseUsage(u)
-                        }
-                        if !fullText.isEmpty {
-                            continuation.yield(.delta(fullText))
+                        } else {
+                            inFlight[cacheKey] = InFlightBox()
+                            inFlightKey = cacheKey
+                            inFlightLock.unlock()
                         }
                     }
 
+                    // ③ 熔断检查
+                    try checkCircuit()
+
+                    // ④ 预算闸门：本月估算花费达到预算就停，中文说清
+                    if config.monthlyBudgetCredits > 0 {
+                        let spent = database.aiCostThisMonthCredits()
+                        if spent >= config.monthlyBudgetCredits {
+                            throw AIError.budgetExceeded(spent: spent, budget: config.monthlyBudgetCredits)
+                        }
+                    }
+
+                    // ⑤ 限并发
+                    let exempt = purpose == "voice_tutor"
+                    try await acquireSlot(exempt: exempt)
+                    slotHeld = !exempt
+
+                    // ③ 重试退避 + 失败降级换模型（已出字不重试，防重复计费/重复内容）
+                    let fallback = routed.model != config.model ? config : lightConfig(from: config)
+                    var attempts: [(cfg: AIConfig, delay: Double)] = [(routed, 0), (routed, 0.8)]
+                    if fallback.model != routed.model {
+                        attempts.append((fallback, 2.0))
+                    }
+
+                    var fullText = ""
+                    var usage: AIUsageInfo?
+                    var usedModel = routed.model
+                    var lastError: Error?
+
+                    for (index, attempt) in attempts.enumerated() {
+                        if attempt.delay > 0 {
+                            try await Task.sleep(nanoseconds: UInt64(attempt.delay * 1_000_000_000))
+                        }
+                        var yieldedAny = false
+                        do {
+                            let result = try await performRequest(
+                                config: attempt.cfg,
+                                messages: messages,
+                                maxTokens: maxTokens,
+                                requestTimeout: requestTimeout
+                            ) { delta in
+                                yieldedAny = true
+                                continuation.yield(.delta(delta))
+                            }
+                            fullText = result.text
+                            usage = result.usage
+                            usedModel = attempt.cfg.model
+                            lastError = nil
+                            break
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch let urlError as URLError where urlError.code == .cancelled {
+                            throw CancellationError()
+                        } catch {
+                            lastError = error
+                            let isLast = index == attempts.count - 1
+                            if yieldedAny || isLast || !isRetryable(error) {
+                                throw error
+                            }
+                            // 否则退避后重试/降级
+                        }
+                    }
+                    if let lastError { throw lastError }
                     if fullText.isEmpty { throw AIError.emptyResponse }
+
+                    recordOutcome(success: true)
 
                     if useCache {
                         let now = Date()
-                        let inputHash = textHash(messages: messages)
-                        let imageHash = imageHash(messages: messages)
                         let entry = AICacheEntry(
                             cacheKey: cacheKey,
                             taskType: purpose,
-                            inputHash: inputHash,
-                            imageHash: imageHash,
-                            modelName: config.model,
+                            inputHash: textHash(messages: messages),
+                            imageHash: imageHash(messages: messages),
+                            modelName: usedModel,
                             promptVersion: promptVersion,
                             contextId: contextId,
                             responseText: fullText,
@@ -402,27 +574,56 @@ enum AIService {
                         database.aiCacheStore(entry)
                     }
 
-                    let finalUsage = usage ?? estimateUsage(messages: messages, output: fullText)
+                    var finalUsage = usage ?? estimateUsage(messages: messages, output: fullText)
+                    finalUsage.modelName = usedModel
                     database.aiLogUsage(
-                        model: config.model,
+                        model: usedModel,
                         purpose: purpose,
                         success: true,
                         cacheHit: false,
                         usage: finalUsage,
                         errorMessage: nil
                     )
+                    if let key = inFlightKey {
+                        inFlightLock.lock()
+                        if let box = inFlight[key] {
+                            box.text = fullText
+                            box.done = true
+                        }
+                        inFlight.removeValue(forKey: key)
+                        inFlightLock.unlock()
+                    }
+                    releaseSlot(exempt: !slotHeld)
+                    slotHeld = false
                     continuation.yield(.finished(usage: finalUsage, cached: false))
                     continuation.finish()
                 } catch is CancellationError {
+                    if slotHeld { releaseSlot(exempt: false) }
+                    finishInFlight(key: inFlightKey, failed: true)
                     continuation.finish(throwing: CancellationError())
                 } catch let urlError as URLError where urlError.code == .cancelled {
+                    if slotHeld { releaseSlot(exempt: false) }
+                    finishInFlight(key: inFlightKey, failed: true)
                     continuation.finish(throwing: CancellationError())
                 } catch {
+                    if slotHeld { releaseSlot(exempt: false) }
+                    finishInFlight(key: inFlightKey, failed: true)
                     let finalError: Error
                     if let urlError = error as? URLError {
                         finalError = AIError.network(networkMessage(for: urlError))
                     } else {
                         finalError = error
+                    }
+                    // 预算/熔断/未配置不计入熔断失败数
+                    if let aiError = finalError as? AIError {
+                        switch aiError {
+                        case .budgetExceeded, .circuitOpen, .notConfigured, .invalidBaseURL:
+                            break
+                        default:
+                            recordOutcome(success: false)
+                        }
+                    } else {
+                        recordOutcome(success: false)
                     }
                     let errorMessage = (finalError as? LocalizedError)?.errorDescription ?? finalError.localizedDescription
                     database.aiLogUsage(
@@ -438,6 +639,104 @@ enum AIService {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    private static func finishInFlight(key: String?, failed: Bool) {
+        guard let key else { return }
+        inFlightLock.lock()
+        if let box = inFlight[key] {
+            box.done = true
+            box.failed = failed
+        }
+        inFlight.removeValue(forKey: key)
+        inFlightLock.unlock()
+    }
+
+    /// 单次网络请求（流式或非流式），delta 逐段回调。重试/降级由 streamChat 编排。
+    private static func performRequest(
+        config: AIConfig,
+        messages: [AIChatMessage],
+        maxTokens: Int,
+        requestTimeout: TimeInterval,
+        onDelta: @escaping (String) -> Void
+    ) async throws -> (text: String, usage: AIUsageInfo?) {
+        let url = try endpointURL(from: config.baseURL)
+        let requestBody = try makeRequestBody(
+            model: config.model,
+            messages: messages,
+            streaming: config.streaming,
+            maxTokens: maxTokens
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = requestTimeout
+        request.httpBody = try JSONSerialization.data(withJSONObject: requestBody, options: [])
+
+        var fullText = ""
+        var usage: AIUsageInfo?
+
+        if config.streaming {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                throw AIError.network("无效的服务器响应")
+            }
+            if http.statusCode != 200 {
+                var errorData = Data()
+                for try await byte in bytes {
+                    errorData.append(byte)
+                    if errorData.count > 4096 { break }
+                }
+                let message = parseErrorMessage(data: errorData, status: http.statusCode)
+                throw AIError.http(status: http.statusCode, message: message)
+            }
+
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("data:") else { continue }
+                let dataStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                if dataStr == "[DONE]" { break }
+                guard let data = dataStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continue
+                }
+
+                if let u = obj["usage"] as? [String: Any] {
+                    usage = parseUsage(u)
+                }
+
+                if let choices = obj["choices"] as? [[String: Any]],
+                   let first = choices.first,
+                   let delta = first["delta"] as? [String: Any],
+                   let content = delta["content"] as? String,
+                   !content.isEmpty {
+                    fullText += content
+                    // 审计修复：响应总长度上限，防异常服务端耗尽内存
+                    if fullText.count > 200_000 { throw AIError.emptyResponse }
+                    onDelta(content)
+                }
+            }
+        } else {
+            let (data, response) = try await session.data(for: request)
+            try validateHTTP(response: response, data: data)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let first = choices.first,
+                  let message = first["message"] as? [String: Any],
+                  let content = message["content"] as? String else {
+                throw AIError.emptyResponse
+            }
+            fullText = content
+            if let u = json["usage"] as? [String: Any] {
+                usage = parseUsage(u)
+            }
+            if !fullText.isEmpty {
+                onDelta(fullText)
+            }
+        }
+        return (fullText, usage)
     }
 
     // MARK: - Private helpers
@@ -540,7 +839,12 @@ enum AIService {
               let completion = intValue(dict["completion_tokens"]) else {
             return nil
         }
-        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: false)
+        // 提示缓存命中：B.AI 在 prompt_tokens_details.cached_tokens 透传（实测确认）
+        var cached = intValue(dict["cached_tokens"]) ?? 0
+        if cached == 0, let details = dict["prompt_tokens_details"] as? [String: Any] {
+            cached = intValue(details["cached_tokens"]) ?? 0
+        }
+        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: false, cachedTokens: cached)
     }
 
     private static func intValue(_ any: Any?) -> Int? {
@@ -649,7 +953,8 @@ extension AppDatabase {
             promptTokens: usage?.promptTokens,
             completionTokens: usage?.completionTokens,
             errorMessage: errorMessage,
-            tokenEstimated: usage?.estimated ?? false
+            tokenEstimated: usage?.estimated ?? false,
+            cachedTokens: usage?.cachedTokens ?? 0
         )
         try? write { db in try log.insert(db) }
         bumpDataVersion()
@@ -678,5 +983,44 @@ extension AppDatabase {
             return (Int(prompt64), Int(completion64), estimated64 == 1)
         }
         return result ?? (0, 0, false)
+    }
+
+    /// 本月估算花费（积分，按价格表逐模型换算，缓存命中输入按一折）
+    /// 与本月提示缓存命中 token 数。价格表外模型不计入花费。
+    func aiMonthCostAndCached() -> (costCredits: Int, cachedTokens: Int) {
+        guard let dbWriter = dbWriter else { return (0, 0) }
+        let calendar = Calendar.current
+        let startOfMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: Date())) ?? Date()
+        let rows: [Row] = (try? dbWriter.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT modelName,
+                    COALESCE(SUM(promptTokens), 0) AS prompt,
+                    COALESCE(SUM(completionTokens), 0) AS completion,
+                    COALESCE(SUM(cachedTokens), 0) AS cached
+                FROM \(AIUsageLog.databaseTableName)
+                WHERE usedAt >= ?
+                GROUP BY modelName
+                """,
+                arguments: [startOfMonth]
+            )
+        }) ?? []
+        var cost = 0
+        var cachedTotal = 0
+        for row in rows {
+            let model: String = row["modelName"] ?? ""
+            let prompt = Int(row["prompt"] as? Int64 ?? 0)
+            let completion = Int(row["completion"] as? Int64 ?? 0)
+            let cached = Int(row["cached"] as? Int64 ?? 0)
+            cachedTotal += cached
+            let usage = AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: true, cachedTokens: cached)
+            cost += AIService.estimatedCostCredits(model: model, usage: usage) ?? 0
+        }
+        return (cost, cachedTotal)
+    }
+
+    func aiCostThisMonthCredits() -> Int {
+        aiMonthCostAndCached().costCredits
     }
 }

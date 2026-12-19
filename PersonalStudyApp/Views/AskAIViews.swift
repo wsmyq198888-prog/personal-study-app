@@ -741,7 +741,7 @@ struct AskAIView: View {
                 Label("重新生成", systemImage: "arrow.clockwise")
             }
             Button {
-                sendPreset("我没懂，请先检查我可能缺的前置知识，用更基础的讲法一步步讲。")
+                sendPreset("我没懂，请先检查我可能缺的前置知识，用更基础的讲法一步步讲。", forceStrongModel: true)
             } label: {
                 Label("没懂", systemImage: "questionmark.circle")
             }
@@ -768,6 +768,12 @@ struct AskAIView: View {
     private func usageText(_ usage: AIUsageInfo) -> String {
         let total = usage.promptTokens + usage.completionTokens
         var text = "tokens \(total)（输入 \(usage.promptTokens) / 输出 \(usage.completionTokens)）"
+        if usage.cachedTokens > 0 {
+            text += " · 缓存命中 \(usage.cachedTokens)"
+        }
+        if let cost = AIService.estimatedCostCredits(model: usage.modelName, usage: usage) {
+            text += " · 约 \(cost) 积分"
+        }
         if usage.estimated {
             text += " · 估算"
         }
@@ -930,7 +936,7 @@ struct AskAIView: View {
         beginStreaming(useCache: true)
     }
 
-    private func sendPreset(_ text: String) {
+    private func sendPreset(_ text: String, forceStrongModel: Bool = false) {
         guard !isGenerating else { return }
         guard config.isConfigured else {
             showConfigAlert = true
@@ -952,10 +958,10 @@ struct AskAIView: View {
             pendingChunks = []
         }
         messages.append(ChatMessage(role: .user, text: text, imageData: nil))
-        beginStreaming(useCache: true)
+        beginStreaming(useCache: true, forceStrongModel: forceStrongModel)
     }
 
-    private func beginStreaming(useCache: Bool) {
+    private func beginStreaming(useCache: Bool, forceStrongModel: Bool = false) {
         guard !isGenerating else { return }
         guard config.isConfigured else {
             showConfigAlert = true
@@ -1006,7 +1012,8 @@ struct AskAIView: View {
                                                   purpose: chunks.isEmpty ? "ask" : "ask-material",
                                                   contextId: contextId,
                                                   useCache: useCache,
-                                                  database: db)
+                                                  database: db,
+                                                  forceStrongModel: forceStrongModel)
                 for try await event in stream {
                     if Task.isCancelled { break }
                     switch event {
@@ -1025,6 +1032,9 @@ struct AskAIView: View {
                             msg.citations = validated.citations
                             msg.retrievalNote = validated.note
                             msg.usage = capturedUsage
+                            if let actualModel = capturedUsage?.modelName, !actualModel.isEmpty {
+                                msg.modelName = actualModel
+                            }
                             msg.cached = capturedCached
                             msg.isStreaming = false
                         }

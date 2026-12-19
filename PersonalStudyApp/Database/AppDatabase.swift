@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 6
+    static let schemaVersion = 7
 
     init() {
         do {
@@ -348,6 +348,13 @@ final class AppDatabase: ObservableObject {
             }
             try db.create(index: "idx_goal_tasks_goal_date", on: "goal_tasks", columns: ["goalId", "date"])
             try db.create(index: "idx_exam_items_exam_date", on: "exam_checklist_items", columns: ["examId", "date"])
+        }
+
+        migrator.registerMigration("v7") { db in
+            // API 层改进：提示缓存命中 token（用量统计/花费估算）
+            try db.alter(table: "ai_usage_logs") { t in
+                t.add(column: "cachedTokens", .integer).notNull().defaults(to: 0)
+            }
         }
 
         try migrator.migrate(pool)

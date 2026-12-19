@@ -486,6 +486,7 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
     var completionTokens: Int?
     var errorMessage: String?
     var tokenEstimated: Bool = false
+    var cachedTokens: Int = 0
 
     init(
         id: String = UUID().uuidString,
@@ -497,7 +498,8 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
         errorMessage: String? = nil,
-        tokenEstimated: Bool = false
+        tokenEstimated: Bool = false,
+        cachedTokens: Int = 0
     ) {
         self.id = id
         self.usedAt = usedAt
@@ -509,6 +511,7 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         self.completionTokens = completionTokens
         self.errorMessage = errorMessage
         self.tokenEstimated = tokenEstimated
+        self.cachedTokens = cachedTokens
     }
 
     // 兼容旧备份（无 tokenEstimated 字段）
@@ -524,11 +527,12 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens)
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         tokenEstimated = try c.decodeIfPresent(Bool.self, forKey: .tokenEstimated) ?? false
+        cachedTokens = try c.decodeIfPresent(Int.self, forKey: .cachedTokens) ?? 0
     }
 
     enum CodingKeys: String, CodingKey {
         case id, usedAt, modelName, purpose, success, cacheHit
-        case promptTokens, completionTokens, errorMessage, tokenEstimated
+        case promptTokens, completionTokens, errorMessage, tokenEstimated, cachedTokens
     }
 }
 

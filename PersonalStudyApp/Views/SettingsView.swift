@@ -11,6 +11,8 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.modelName) private var modelName = "gemini-3.5-flash"
     @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
     @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
+    @AppStorage(AISettingsKeys.autoRouting) private var autoRoutingEnabled = true
+    @AppStorage(AISettingsKeys.monthlyBudgetCredits) private var monthlyBudgetCredits = 0
     @AppStorage(AISettingsKeys.voiceModelName) private var voiceModelName = ""
     @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.48
     @AppStorage(AISettingsKeys.voiceIdentifier) private var voiceIdentifier = ""
@@ -34,6 +36,7 @@ struct SettingsView: View {
     @State private var testResultText = ""
     @State private var testSucceeded = false
     @State private var tokenTotals: (prompt: Int, completion: Int, hasEstimated: Bool) = (0, 0, false)
+    @State private var monthCost: (costCredits: Int, cachedTokens: Int) = (0, 0)
     @State private var lightKeySaved = false
 
     @State private var showingExporter = false
@@ -72,6 +75,30 @@ struct SettingsView: View {
                                 .monospacedDigit()
                         } label: {
                             Text("缓存命中")
+                        }
+
+                        LabeledContent {
+                            Text("\(monthCost.cachedTokens)")
+                                .monospacedDigit()
+                        } label: {
+                            Text("提示缓存命中 Token")
+                        }
+
+                        LabeledContent {
+                            Text("约 \(monthCost.costCredits) 积分")
+                                .monospacedDigit()
+                        } label: {
+                            Text("本月估算花费")
+                        }
+
+                        if monthlyBudgetCredits > 0 {
+                            LabeledContent {
+                                Text("\(max(0, monthlyBudgetCredits - monthCost.costCredits)) 积分")
+                                    .monospacedDigit()
+                                    .foregroundStyle(monthCost.costCredits >= monthlyBudgetCredits * 4 / 5 ? Color.orange : Color.primary)
+                            } label: {
+                                Text(monthCost.costCredits >= monthlyBudgetCredits ? "预算已用完" : (monthCost.costCredits >= monthlyBudgetCredits * 4 / 5 ? "预算快用完了" : "本月预算剩余"))
+                            }
                         }
 
                         LabeledContent {
@@ -159,6 +186,23 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
 
                     Toggle("流式输出（逐字显示）", isOn: $streamingEnabled)
+
+                    Toggle("自动模型路由（简单任务走便宜模型）", isOn: $autoRoutingEnabled)
+
+                    Text("开着时：打标签、检索扩展、短问答等简单任务自动用轻量模型（没设轻量模型时用 claude-haiku-5.5），拍题讲解和难题用主模型；点「没懂」会自动升级主模型重讲。关掉则全部用主模型。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    Stepper(value: $monthlyBudgetCredits, in: 0...10000000, step: 100000) {
+                        LabeledContent("月预算") {
+                            Text(monthlyBudgetCredits == 0 ? "不限" : "\(monthlyBudgetCredits) 积分")
+                                .monospacedDigit()
+                        }
+                    }
+
+                    Text("本月估算花费达到预算后 AI 会停下并提醒，防止额度不知不觉花完。花费按价格表估算，实际以 B.AI 账单为准。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
                     Button {
                         testConnection()
@@ -504,6 +548,7 @@ struct SettingsView: View {
         counts = database.counts()
         aiUsage = database.aiUsageThisMonth()
         tokenTotals = database.aiTokenTotalsThisMonth()
+        monthCost = database.aiMonthCostAndCached()
     }
 
     private func testConnection() {
