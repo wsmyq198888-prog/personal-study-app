@@ -88,7 +88,7 @@ private struct ExamCardView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var accent: Color {
-        AppTheme.subjectColor(plan.subject, scheme: colorScheme)
+        AppTheme.subjectColor(plan.subject, colorScheme)
     }
 
     private var daysLeft: Int {
@@ -153,7 +153,7 @@ private struct ExamCardView: View {
     }
 
     var body: some View {
-        GlassCard(radius: 20, padding: 16, level: .regular, glow: false) {
+        GlassCard(radius: 20, padding: 16, level: .regular) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .top, spacing: 12) {
                     SubjectIconContainer(subject: plan.subject, size: 44)
@@ -228,6 +228,7 @@ struct ExamDetailView: View {
     @State private var progress: ExamProgress?
     @State private var activeAlert: ActiveAlert?
     @State private var showEditSheet = false
+    @State private var showExport = false
 
     init(examId: String, initialPlan: ExamPlan) {
         self.examId = examId
@@ -282,7 +283,14 @@ struct ExamDetailView: View {
         .navigationTitle(plan.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    showExport = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("导出 PDF")
+
                 Button {
                     showEditSheet = true
                 } label: {
@@ -290,6 +298,10 @@ struct ExamDetailView: View {
                 }
                 .accessibilityLabel("编辑考试")
             }
+        }
+        .sheet(isPresented: $showExport) {
+            ExportCenterView(initialTab: .exam)
+                .environmentObject(database)
         }
         .sheet(isPresented: $showEditSheet) {
             ExamEditorView(existing: plan) {
@@ -346,9 +358,9 @@ struct ExamDetailView: View {
     }
 
     private var headerCard: some View {
-        let accent = AppTheme.subjectColor(plan.subject, scheme: colorScheme)
+        let accent = AppTheme.subjectColor(plan.subject, colorScheme)
 
-        return GlassCard(radius: 24, padding: 20, level: .hero, glow: true) {
+        return GlassCard(radius: 24, padding: 20, level: .hero, glow: AppTheme.accent(colorScheme)) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 12) {
                     SubjectIconContainer(subject: plan.subject, size: 48)
@@ -425,7 +437,7 @@ struct ExamDetailView: View {
     }
 
     private var summaryCard: some View {
-        GlassCard(radius: 18, padding: 14, level: .thin, glow: true) {
+        GlassCard(radius: 18, padding: 14, level: .thin, glow: AppTheme.accent(colorScheme)) {
             HStack(spacing: 12) {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.title2)
@@ -460,7 +472,7 @@ struct ExamDetailView: View {
             }
 
             if checklist.isEmpty {
-                GlassCard(radius: 16, padding: 16, level: .thin, glow: false) {
+                GlassCard(radius: 16, padding: 16, level: .thin) {
                     HStack(spacing: 12) {
                         Image(systemName: "checklist")
                             .font(.title3)
@@ -500,7 +512,7 @@ struct ExamDetailView: View {
     private var actionCard: some View {
         let accent = AppTheme.accent(colorScheme)
 
-        return GlassCard(radius: 20, padding: 14, level: .regular, glow: false) {
+        return GlassCard(radius: 20, padding: 14, level: .regular) {
             VStack(spacing: 12) {
                 HStack(spacing: 10) {
                     Button {
@@ -659,7 +671,7 @@ struct ExamDetailView: View {
     }
 
     private func checklistRow(_ item: ExamChecklistItem) -> some View {
-        GlassCard(radius: 16, padding: 12, level: .thin, glow: false) {
+        GlassCard(radius: 16, padding: 12, level: .thin) {
             HStack(alignment: .top, spacing: 12) {
                 Button {
                     toggle(item)

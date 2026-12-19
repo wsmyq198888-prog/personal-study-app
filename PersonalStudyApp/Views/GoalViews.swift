@@ -132,7 +132,7 @@ struct GoalsView: View {
     }
 
     private var introCard: some View {
-        GlassCard(radius: 26, padding: 18, level: .hero, glow: true) {
+        GlassCard(radius: 26, padding: 18, level: .hero, glow: AppTheme.accent(colorScheme)) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "target")
@@ -373,7 +373,7 @@ struct GoalDetailView: View {
     }
 
     private func headerCard(for goal: StudyGoal) -> some View {
-        GlassCard(radius: 24, padding: 18, level: .hero, glow: true) {
+        GlassCard(radius: 24, padding: 18, level: .hero, glow: AppTheme.accent(colorScheme)) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 12) {
                     SubjectIconContainer(subject: goal.subject, size: 46)
@@ -438,7 +438,7 @@ struct GoalDetailView: View {
     }
 
     private func todaySessionCard(for goal: StudyGoal, proxy: ScrollViewProxy) -> some View {
-        GlassCard(radius: 24, padding: 16, level: .regular, glow: false) {
+        GlassCard(radius: 24, padding: 16, level: .regular) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("今日会话")
@@ -515,7 +515,7 @@ struct GoalDetailView: View {
     }
 
     private func pausedCard(for goal: StudyGoal) -> some View {
-        GlassCard(radius: 24, padding: 16, level: .thin, glow: false) {
+        GlassCard(radius: 24, padding: 16, level: .thin) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "pause.circle.fill")
@@ -539,7 +539,7 @@ struct GoalDetailView: View {
     }
 
     private func completedCard(for goal: StudyGoal) -> some View {
-        GlassCard(radius: 24, padding: 16, level: .thin, glow: false) {
+        GlassCard(radius: 24, padding: 16, level: .thin) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.seal.fill")
@@ -573,7 +573,7 @@ struct GoalDetailView: View {
     }
 
     private func controlsCard(for goal: StudyGoal, proxy: ScrollViewProxy) -> some View {
-        GlassCard(radius: 22, padding: 16, level: .thin, glow: false) {
+        GlassCard(radius: 22, padding: 16, level: .thin) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("目标操作")
                     .font(.headline)
@@ -936,7 +936,7 @@ struct GoalEditorView: View {
     }
 
     private var accent: Color {
-        AppTheme.subjectColor(subject, scheme: colorScheme)
+        AppTheme.subjectColor(subject, colorScheme)
     }
 
     private var selectedKnowledgePoints: [String] {
@@ -1160,7 +1160,7 @@ private struct GoalCardView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var accent: Color {
-        AppTheme.subjectColor(goal.subject, scheme: colorScheme)
+        AppTheme.subjectColor(goal.subject, colorScheme)
     }
 
     private var todayProgress: Double {
@@ -1292,7 +1292,7 @@ private struct GoalTaskRow: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var accent: Color {
-        AppTheme.subjectColor(subject, scheme: colorScheme)
+        AppTheme.subjectColor(subject, colorScheme)
     }
 
     private var kindColor: Color {

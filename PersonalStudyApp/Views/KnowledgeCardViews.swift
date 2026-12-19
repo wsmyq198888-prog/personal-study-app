@@ -10,6 +10,7 @@ struct KnowledgeCardsView: View {
     @State private var searchText: String = ""
     @State private var cards: [KnowledgeCard] = []
     @State private var isEditorPresented = false
+    @State private var showExport = false
 
     var body: some View {
         NavigationStack {
@@ -50,7 +51,14 @@ struct KnowledgeCardsView: View {
                         placement: .navigationBarDrawer(displayMode: .always),
                         prompt: "搜索标题、正文或知识点")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showExport = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出 PDF")
+
                     Button {
                         isEditorPresented = true
                     } label: {
@@ -59,6 +67,10 @@ struct KnowledgeCardsView: View {
                     }
                     .accessibilityLabel("新建知识卡")
                 }
+            }
+            .sheet(isPresented: $showExport) {
+                ExportCenterView(initialTab: .cards)
+                    .environmentObject(database)
             }
             .sheet(isPresented: $isEditorPresented) {
                 KnowledgeCardEditorView { reload() }

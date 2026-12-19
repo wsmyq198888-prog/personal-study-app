@@ -504,6 +504,7 @@ struct LibraryView: View {
     @State private var pageCounts: [String: Int] = [:]
     @State private var importSource: MaterialImportSource?
     @State private var pendingFileURL: URL?
+    @State private var showSemanticSearch = false
 
     private var isSearching: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -579,7 +580,14 @@ struct LibraryView: View {
             .navigationTitle("资料")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showSemanticSearch = true
+                    } label: {
+                        Image(systemName: "sparkle.magnifyingglass")
+                    }
+                    .accessibilityLabel("语义检索")
+
                     Menu {
                         Button { importSource = .scan } label: { Label("扫描文档", systemImage: "doc.viewfinder") }
                         Button { importSource = .photos } label: { Label("从相册导入", systemImage: "photo.on.rectangle") }
@@ -589,6 +597,10 @@ struct LibraryView: View {
                         Image(systemName: "plus.circle.fill").font(.title3)
                     }
                 }
+            }
+            .sheet(isPresented: $showSemanticSearch) {
+                SemanticSearchView()
+                    .environmentObject(database)
             }
             .sheet(item: $importSource) { source in
                 MaterialImportView(source: source, defaultSubject: selectedSubject, presetFileURL: pendingFileURL) {
@@ -742,6 +754,8 @@ struct MistakesView: View {
     @State private var masteryFilter: MasteryStatus? = nil
     @State private var showEditor = false
     @State private var showExamSplit = false
+    @State private var showExport = false
+    @State private var showSemanticSearch = false
 
     var body: some View {
         NavigationStack {
@@ -804,6 +818,20 @@ struct MistakesView: View {
                     .accessibilityLabel("试卷自动切题")
 
                     Button {
+                        showSemanticSearch = true
+                    } label: {
+                        Image(systemName: "sparkle.magnifyingglass")
+                    }
+                    .accessibilityLabel("语义检索")
+
+                    Button {
+                        showExport = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出 PDF")
+
+                    Button {
                         showEditor = true
                     } label: {
                         Image(systemName: "plus.circle.fill")
@@ -814,6 +842,14 @@ struct MistakesView: View {
             }
             .sheet(isPresented: $showExamSplit) {
                 ExamSplitView()
+            }
+            .sheet(isPresented: $showExport) {
+                ExportCenterView(initialTab: .mistakes)
+                    .environmentObject(database)
+            }
+            .sheet(isPresented: $showSemanticSearch) {
+                SemanticSearchView()
+                    .environmentObject(database)
             }
             .sheet(isPresented: $showEditor) {
                 MistakeEditorView(defaultSubject: defaultSubject) {

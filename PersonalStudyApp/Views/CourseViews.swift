@@ -113,7 +113,7 @@ struct CourseCenterView: View {
     }
 
     private var headerCard: some View {
-        GlassCard(radius: 20, padding: 16, level: .regular, glow: true) {
+        GlassCard(radius: 20, padding: 16, level: .regular, glow: AppTheme.accent(colorScheme)) {
             VStack(alignment: .leading, spacing: 8) {
                 Label("网课学习中心", systemImage: "play.rectangle.on.rectangle.fill")
                     .font(.headline)
@@ -142,7 +142,7 @@ struct CourseCenterView: View {
                     FilterChip(
                         title: subject.rawValue,
                         icon: "book.closed.fill",
-                        color: AppTheme.subjectColor(subject, scheme: colorScheme),
+                        color: AppTheme.subjectColor(subject, colorScheme),
                         isSelected: selectedSubjectRaw == subject.rawValue
                     ) {
                         selectedSubjectRaw = subject.rawValue
@@ -200,7 +200,7 @@ struct CourseCenterView: View {
             }
 
             if courseLinks.isEmpty && savedCourseMaterials.isEmpty {
-                GlassCard(radius: 16, padding: 14, level: .thin, glow: false) {
+                GlassCard(radius: 16, padding: 14, level: .thin) {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("还没有保存网课链接", systemImage: "link.badge.plus")
                             .font(.subheadline.weight(.semibold))
@@ -224,7 +224,7 @@ struct CourseCenterView: View {
     private func weakRow(_ stat: KnowledgePointStat, index: Int) -> some View {
         let key = "\(stat.subjectRaw)|\(stat.name)"
 
-        return GlassCard(radius: 16, padding: 12, level: .thin, glow: false) {
+        return GlassCard(radius: 16, padding: 12, level: .thin) {
             HStack(alignment: .center, spacing: 12) {
                 SubjectIconContainer(subject: stat.subject, size: 38)
 
@@ -272,7 +272,7 @@ struct CourseCenterView: View {
     }
 
     private func recommendationGroupView(_ group: RecommendationGroup) -> some View {
-        GlassCard(radius: 18, padding: 14, level: .regular, glow: false) {
+        GlassCard(radius: 18, padding: 14, level: .regular) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     if let subject = group.subject {
@@ -401,7 +401,7 @@ struct CourseCenterView: View {
     private func courseLinkRow(_ link: CourseLink) -> some View {
         let subject = link.subject
 
-        return GlassCard(radius: 16, padding: 12, level: .thin, glow: false) {
+        return GlassCard(radius: 16, padding: 12, level: .thin) {
             HStack(spacing: 10) {
                 Button {
                     openLink(link.urlString)
@@ -481,7 +481,7 @@ struct CourseCenterView: View {
         let subject = material.subject
         let sourceType = material.sourceType
 
-        return GlassCard(radius: 16, padding: 12, level: .thin, glow: false) {
+        return GlassCard(radius: 16, padding: 12, level: .thin) {
             Button {
                 openLink(material.urlString)
             } label: {
@@ -525,7 +525,7 @@ struct CourseCenterView: View {
     }
 
     private var emptyWeakCard: some View {
-        GlassCard(radius: 16, padding: 14, level: .thin, glow: false) {
+        GlassCard(radius: 16, padding: 14, level: .thin) {
             HStack(spacing: 10) {
                 Image(systemName: "tray")
                     .foregroundStyle(.secondary)
@@ -537,7 +537,7 @@ struct CourseCenterView: View {
     }
 
     private var emptyRecommendationCard: some View {
-        GlassCard(radius: 16, padding: 14, level: .thin, glow: false) {
+        GlassCard(radius: 16, padding: 14, level: .thin) {
             VStack(alignment: .leading, spacing: 8) {
                 Label("还没有推荐", systemImage: "sparkles")
                     .font(.subheadline.weight(.semibold))
