@@ -1,22 +1,13 @@
 import SwiftUI
-import SwiftData
 
 @main
 struct PersonalStudyApp: App {
+    @StateObject private var database = AppDatabase()
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .environmentObject(database)
         }
-        .modelContainer(for: [
-            StudyMaterial.self,
-            MaterialPage.self,
-            Mistake.self,
-            ReviewLog.self,
-            AICacheEntry.self,
-            AIUsageLog.self,
-            CourseLink.self,
-            ExamPlan.self,
-            StudyCheckIn.self
-        ])
     }
 }
