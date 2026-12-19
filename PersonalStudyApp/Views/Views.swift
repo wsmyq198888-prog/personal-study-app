@@ -594,7 +594,10 @@ struct LibraryView: View {
     }
 
     private func materialMeta(_ material: Material) -> String {
-        [material.grade, material.chapter, material.sourceType] + material.tags.map { "#\($0)" }
+        let base: [String] = [material.grade, material.chapter, material.sourceType]
+        let tagLabels: [String] = material.tags.map { "#\($0)" }
+        let parts: [String] = base + tagLabels
+        return parts
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "·")
