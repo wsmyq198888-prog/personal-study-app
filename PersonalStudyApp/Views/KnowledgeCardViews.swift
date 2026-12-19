@@ -743,6 +743,8 @@ struct KnowledgeCardEditorView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle(isEditing ? "编辑知识卡" : "新建知识卡")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Color Hex
 
@@ -490,5 +491,66 @@ struct StaggeredEntrance: ViewModifier {
 extension View {
     func staggeredEntrance(index: Int) -> some View {
         modifier(StaggeredEntrance(index: index))
+    }
+}
+
+// MARK: - Keyboard Dismiss On Blank Tap
+
+/// 点击空白处收起键盘：手势挂在窗口上且不取消触摸传递，
+/// 按钮点击照常触发；点在输入框本身上时不收起，保证点输入框立刻弹键盘。
+private final class KeyboardDismissTapView: UIView, UIGestureRecognizerDelegate {
+    private var tapRecognizer: UITapGestureRecognizer?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let window {
+            if tapRecognizer == nil {
+                let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+                tap.cancelsTouchesInView = false
+                tap.delegate = self
+                window.addGestureRecognizer(tap)
+                tapRecognizer = tap
+            }
+        } else if let tapRecognizer {
+            tapRecognizer.view?.removeGestureRecognizer(tapRecognizer)
+            self.tapRecognizer = nil
+        }
+    }
+
+    @objc private func handleTap() {
+        window?.endEditing(true)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view {
+            if current is UITextField || current is UITextView {
+                return false
+            }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
+private struct KeyboardDismissTapInstaller: UIViewRepresentable {
+    func makeUIView(context: Context) -> KeyboardDismissTapView {
+        let view = KeyboardDismissTapView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+    func updateUIView(_ uiView: KeyboardDismissTapView, context: Context) {}
+}
+
+extension View {
+    /// 点空白处立刻收起键盘（不吞按钮点击，点输入框本身不收起）。
+    func dismissKeyboardOnBlankTap() -> some View {
+        background(KeyboardDismissTapInstaller())
     }
 }

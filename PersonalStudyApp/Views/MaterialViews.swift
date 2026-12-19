@@ -162,6 +162,8 @@ struct MaterialImportView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle("导入资料")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -802,6 +804,8 @@ struct PageProofreadView: View {
                     Section("预览") { LatexTextView(text: latex) }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle("校对文字")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -893,6 +897,8 @@ struct MaterialEditView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle("编辑材料")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -139,6 +139,7 @@ struct AskAIView: View {
                 conversationArea
             }
         }
+        .dismissKeyboardOnBlankTap()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             inputBar
         }
@@ -853,6 +854,8 @@ struct AskAIView: View {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                     )
+                    .contentShape(Rectangle())
+                    .onTapGesture { inputFocused = true }
 
                 Button {
                     if isGenerating {

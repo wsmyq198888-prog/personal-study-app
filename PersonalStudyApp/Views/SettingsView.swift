@@ -296,6 +296,8 @@ struct SettingsView: View {
             }
             .scrollContentBackground(.hidden)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .dismissKeyboardOnBlankTap()
         .navigationTitle("设置")
         .navigationBarTitleDisplayMode(.large)
         .tint(AppTheme.accent(colorScheme))

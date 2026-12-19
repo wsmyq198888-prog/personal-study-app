@@ -911,6 +911,8 @@ struct CourseLinkEditorView: View {
             }
             .scrollContentBackground(.hidden)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .dismissKeyboardOnBlankTap()
         .navigationTitle(existing == nil ? "添加网课链接" : "编辑网课链接")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -199,6 +199,7 @@ struct SemanticSearchView: View {
             }
             .padding(.vertical, 8)
         }
+        .dismissKeyboardOnBlankTap()
         .scrollDismissesKeyboard(.interactively)
     }
 

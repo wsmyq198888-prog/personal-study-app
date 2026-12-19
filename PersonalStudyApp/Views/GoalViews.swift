@@ -1017,6 +1017,8 @@ struct GoalEditorView: View {
                 .scrollContentBackground(.hidden)
                 .background(Color.clear)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle(existing == nil ? "新建目标" : "编辑目标")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -103,6 +103,8 @@ struct MistakeEditorView: View {
             }
             .scrollContentBackground(.hidden)
             .background(AuroraBackground().ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle(existing == nil ? "录入错题" : "编辑错题")
             .navigationBarTitleDisplayMode(.inline)
             .tint(AppTheme.accent(scheme))

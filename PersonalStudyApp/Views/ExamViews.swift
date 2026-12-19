@@ -949,6 +949,8 @@ struct ExamEditorView: View {
                 .scrollContentBackground(.hidden)
                 .background(Color.clear)
             }
+            .scrollDismissesKeyboard(.interactively)
+            .dismissKeyboardOnBlankTap()
             .navigationTitle(existing == nil ? "新建考试" : "编辑考试")
             .navigationBarTitleDisplayMode(.inline)
             .tint(AppTheme.accent(colorScheme))
