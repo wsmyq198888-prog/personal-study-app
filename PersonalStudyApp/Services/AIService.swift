@@ -298,6 +298,8 @@ enum AIService {
                                let content = delta["content"] as? String,
                                !content.isEmpty {
                                 fullText += content
+                                // 审计修复：响应总长度上限，防异常服务端耗尽内存
+                                if fullText.count > 200_000 { throw AIError.emptyResponse }
                                 continuation.yield(.delta(content))
                             }
                         }
@@ -386,10 +388,13 @@ enum AIService {
         while s.hasSuffix("/") { s.removeLast() }
         guard !s.isEmpty else { throw AIError.invalidBaseURL }
         guard var comps = URLComponents(string: s) else { throw AIError.invalidBaseURL }
-        guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        // 审计修复：密钥走 Bearer 头，强制 https（本机调试地址除外），防明文泄露
+        guard let scheme = comps.scheme?.lowercased() else { throw AIError.invalidBaseURL }
+        guard let host = comps.host?.lowercased() else { throw AIError.invalidBaseURL }
+        let isLocal = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        guard scheme == "https" || (scheme == "http" && isLocal) else {
             throw AIError.invalidBaseURL
         }
-        guard comps.host != nil else { throw AIError.invalidBaseURL }
 
         var path = comps.path
         if path.hasSuffix("/chat/completions") {

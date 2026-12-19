@@ -100,7 +100,7 @@ struct SettingsView: View {
                     }
                     .tint(AppTheme.accent(colorScheme))
 
-                    Text("备份包含全部数据和图片，不含 AI 密钥。覆盖安装或重装前先导出，装好后导入恢复；也兼容旧版备份。")
+                    Text("备份包含全部学习数据、图片和 AI 问答缓存，不含 AI 密钥；文件请妥善保管，不要发给他人。覆盖安装或重装前先导出，装好后导入恢复；也兼容旧版备份。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

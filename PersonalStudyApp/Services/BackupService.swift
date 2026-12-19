@@ -185,6 +185,10 @@ enum BackupService {
     }
 
     static func importData(_ data: Data, database: AppDatabase) throws {
+        // 审计修复：导入大小上限，防止超大/恶意备份耗尽内存
+        guard data.count <= 300 * 1024 * 1024 else {
+            throw BackupError.invalidFile("备份文件过大（超过 300MB），已拒绝导入")
+        }
         let peekDecoder = JSONDecoder()
         guard let peek = try? peekDecoder.decode(Peek.self, from: data) else {
             throw BackupError.invalidFile("备份文件无法识别或已损坏")
@@ -420,6 +424,32 @@ enum BackupService {
         images: [String: String],
         database: AppDatabase
     ) throws {
+        // 审计修复（P1 原子性）：先完整校验，再把图片写到全新文件名（永不覆盖旧图），
+        // DB 事务成为唯一提交点；事务失败只删暂存新图，旧数据与旧图完好。
+        func ensureUniqueIDs<T>(_ items: [T], _ id: (T) -> String) throws {
+            var seen = Set<String>()
+            for item in items {
+                let value = id(item)
+                guard !value.isEmpty, seen.insert(value).inserted else {
+                    throw BackupError.invalidFile("备份文件存在重复或空的记录编号，已拒绝导入")
+                }
+            }
+        }
+        try ensureUniqueIDs(materials, \.id)
+        try ensureUniqueIDs(materialPages, \.id)
+        try ensureUniqueIDs(mistakes, \.id)
+        try ensureUniqueIDs(reviewLogs, \.id)
+        try ensureUniqueIDs(knowledgeCards, \.id)
+        try ensureUniqueIDs(aiCacheEntries, \.id)
+        try ensureUniqueIDs(aiUsageLogs, \.id)
+        try ensureUniqueIDs(courseLinks, \.id)
+        try ensureUniqueIDs(examPlans, \.id)
+        try ensureUniqueIDs(checkIns, \.id)
+        try ensureUniqueIDs(studyGoals, \.id)
+        try ensureUniqueIDs(goalTasks, \.id)
+        try ensureUniqueIDs(examChecklistItems, \.id)
+        try ensureUniqueIDs(courseRecommendations, \.id)
+
         var imageData: [String: Data] = [:]
         for (name, base64) in images {
             guard let data = Data(base64Encoded: base64) else {
@@ -428,11 +458,35 @@ enum BackupService {
             imageData[name] = data
         }
 
-        for (name, data) in imageData {
-            try ImageStore.write(data: data, fileName: name)
+        // 图片重映射到全新 UUID 文件名，记录引用同步改名
+        var nameMap: [String: String] = [:]
+        var stagedNames: [String] = []
+        do {
+            for (name, data) in imageData {
+                let ext = (name as NSString).pathExtension
+                let newName = "\(UUID().uuidString).\(ext.isEmpty ? "jpg" : ext)"
+                try ImageStore.write(data: data, fileName: newName)
+                nameMap[name] = newName
+                stagedNames.append(newName)
+            }
+        } catch {
+            for name in stagedNames { ImageStore.delete(fileName: name) }
+            throw error
+        }
+        func remapped(_ path: String) -> String {
+            if path.isEmpty { return path }
+            return nameMap[path] ?? nameMap[(path as NSString).lastPathComponent] ?? path
+        }
+        var materialPages = materialPages
+        for i in materialPages.indices { materialPages[i].imagePath = remapped(materialPages[i].imagePath) }
+        var mistakes = mistakes
+        for i in mistakes.indices {
+            mistakes[i].imagePath = remapped(mistakes[i].imagePath)
+            mistakes[i].cleanImagePath = remapped(mistakes[i].cleanImagePath)
         }
 
-        try database.write { db in
+        do {
+            try database.write { db in
             try GoalTask.deleteAll(db)
             try ExamChecklistItem.deleteAll(db)
             try CourseRecommendation.deleteAll(db)
@@ -490,6 +544,11 @@ enum BackupService {
             for rec in courseRecommendations {
                 try rec.insert(db)
             }
+            }
+        } catch {
+            // 事务失败：只清理暂存新图，旧数据库与旧图片保持原样
+            for name in stagedNames { ImageStore.delete(fileName: name) }
+            throw error
         }
 
         var referencedImages = Set<String>()

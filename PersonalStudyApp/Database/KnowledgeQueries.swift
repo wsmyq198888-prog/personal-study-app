@@ -256,7 +256,9 @@ extension AppDatabase {
                 try MaterialPage.fetchOne(db, key: id)
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] fetchMaterialPage 失败: \(error)")
+            #endif
             return nil
         }
     }
@@ -350,7 +352,9 @@ extension AppDatabase {
                     }
                 }
             } catch {
+                #if DEBUG
                 print("[KnowledgeQueries] FTS 检索失败: \(error)")
+                #endif
             }
         }
 
@@ -432,7 +436,9 @@ extension AppDatabase {
                     }
                 }
             } catch {
+                #if DEBUG
                 print("[KnowledgeQueries] LIKE 补充检索失败: \(error)")
+                #endif
             }
         }
 
@@ -488,7 +494,9 @@ extension AppDatabase {
                 return try KnowledgeCard.fetchAll(db, sql: sql, arguments: StatementArguments(args))
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] fetchKnowledgeCards 失败: \(error)")
+            #endif
             return []
         }
     }
@@ -500,7 +508,9 @@ extension AppDatabase {
                 try KnowledgeCard.fetchOne(db, key: id)
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] fetchKnowledgeCard 失败: \(error)")
+            #endif
             return nil
         }
     }
@@ -588,7 +598,9 @@ extension AppDatabase {
                 return KnowledgeSupport.aggregate(mistakes: mistakes, cards: cards, lastWrongByMistake: lastWrongByMistake)
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] knowledgePointStats 失败: \(error)")
+            #endif
             return []
         }
     }
@@ -607,7 +619,9 @@ extension AppDatabase {
                 m.knowledgePoints.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == target }
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] mistakesForKnowledgePoint 失败: \(error)")
+            #endif
             return []
         }
     }
@@ -626,7 +640,9 @@ extension AppDatabase {
                 c.knowledgePoints.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == target }
             }
         } catch {
+            #if DEBUG
             print("[KnowledgeQueries] cardsForKnowledgePoint 失败: \(error)")
+            #endif
             return []
         }
     }
