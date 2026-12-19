@@ -176,6 +176,9 @@ final class KokoroPackDownloader: NSObject, ObservableObject {
     private var fileIndex = 0
     private var completedBytes: Int64 = 0   // 已完成文件的总字节
     private var resumeData: Data?
+    private var resumeFileName: String?
+    private var pausedBytesFloor: Int64 = 0
+    private var pauseGeneration = 0
     private var cancelRequested = false
 
     override init() {
@@ -200,8 +203,14 @@ final class KokoroPackDownloader: NSObject, ObservableObject {
                 total += min(fileSize(partURL(file.name)), file.size)
             }
         }
+        // 暂停保留的 resumeData 字节不在 .part 里，进度不能倒退显示
+        if resumeData != nil || phase == .paused { total = max(total, pausedBytesFloor) }
         downloadedBytes = total
-        if phase != .downloading, phase != .verifying {
+        // 审计修复：.failed 提示不能被刷新覆盖成 paused/idle（错误原因会消失）
+        switch phase {
+        case .downloading, .verifying, .failed(_):
+            break
+        case .idle, .paused, .installed:
             phase = KokoroPack.isInstalled ? .installed : (total > 0 ? .paused : .idle)
         }
     }
@@ -223,6 +232,7 @@ final class KokoroPackDownloader: NSObject, ObservableObject {
         }
         try? FileManager.default.createDirectory(at: KokoroPack.directory, withIntermediateDirectories: true)
         cancelRequested = false
+        pauseGeneration += 1   // 作废还没回来的暂停回调，防旧 resumeData 串台
         phase = .downloading
         fileIndex = 0
         completedBytes = 0
@@ -251,13 +261,26 @@ final class KokoroPackDownloader: NSObject, ObservableObject {
             phase = .failed("下载地址不对：\(urlString)")
             return
         }
-        // 有 .part 就带 Range 续传；服务器不支持续传时自动整文件重下
-        var request = URLRequest(url: url)
-        let partSize = fileSize(partURL(file.name))
-        if partSize > 0, partSize < file.size {
-            request.setValue("bytes=\(partSize)-", forHTTPHeaderField: "Range")
+        // 审计修复：暂停保留的 resumeData 优先（当前文件已下字节真保留）；
+        // 没有就带 Range 从 .part 续传；服务器不支持续传时自动整文件重下
+        let newTask: URLSessionDownloadTask
+        if let resumeData, resumeFileName == file.name {
+            newTask = session.downloadTask(withResumeData: resumeData)
+            self.resumeData = nil
+            resumeFileName = nil
+            pausedBytesFloor = 0
+        } else {
+            // resumeData 与当前文件对不上（已下完/换文件）即作废，防进度虚高
+            resumeData = nil
+            resumeFileName = nil
+            pausedBytesFloor = 0
+            var request = URLRequest(url: url)
+            let partSize = fileSize(partURL(file.name))
+            if partSize > 0, partSize < file.size {
+                request.setValue("bytes=\(partSize)-", forHTTPHeaderField: "Range")
+            }
+            newTask = session.downloadTask(with: request)
         }
-        let newTask = session.downloadTask(with: request)
         newTask.taskDescription = file.name
         task = newTask
         newTask.resume()
@@ -265,15 +288,35 @@ final class KokoroPackDownloader: NSObject, ObservableObject {
 
     func pause() {
         guard phase == .downloading else { return }
-        // 暂停即停当前文件，已下部分保留在 .part，继续时 Range 续传
-        task?.cancel()
-        task = nil
+        // 审计修复：普通 cancel() 会丢弃当前文件已下字节（.part 只在下完时才写，
+        // 首个文件 114MB 暂停即全丢）。改用 cancel(byProducingResumeData:)
+        // 让系统保留已下部分，继续时 downloadTask(withResumeData:) 真续传。
+        pauseGeneration += 1
+        let generation = pauseGeneration
+        let fileName = currentFileName
+        pausedBytesFloor = downloadedBytes
         phase = .paused
+        if let task {
+            task.cancel(byProducingResumeData: { [weak self] data in
+                Task { @MainActor [weak self] in
+                    guard let self, self.pauseGeneration == generation else { return }
+                    self.resumeData = data
+                    self.resumeFileName = data == nil ? nil : fileName
+                    if data == nil { self.pausedBytesFloor = 0 }
+                    self.refreshDownloadedBytes()
+                }
+            })
+        }
+        task = nil
         refreshDownloadedBytes()
     }
 
     func cancelAndDelete() {
         cancelRequested = true
+        pauseGeneration += 1
+        resumeData = nil
+        resumeFileName = nil
+        pausedBytesFloor = 0
         task?.cancel()
         task = nil
         KokoroEngine.shared.unload()
@@ -351,28 +394,56 @@ extension KokoroPackDownloader: URLSessionDownloadDelegate {
         let dest = KokoroPack.fileURL(name)
         var moveError: String?
         do {
-            if status == 206, fm.fileExists(atPath: part.path) {
-                // 续传成功：把新下的一段拼到 .part 后面
-                let handle = try FileHandle(forWritingTo: part)
-                try handle.seekToEnd()
-                let data = try Data(contentsOf: location)
-                try handle.write(contentsOf: data)
-                try handle.close()
-            } else {
-                // 200 整文件（或服务器忽略 Range）：直接覆盖
+            // 审计修复：按大小+Content-Range 判定拼法，不只看 206。
+            // resumeData 续传下完的是整文件（大小=expected）必须覆盖不能拼接；
+            // Range 续传的片段必须核对起始偏移与 .part 长度一致才可拼接，
+            // 偏移对不上说明 .part 已不可信，清掉该文件重下（最终还有 SHA256 兜底）。
+            let expected = KokoroPack.files.first { $0.name == name }?.size ?? 0
+            let locationSize = ((try? fm.attributesOfItem(atPath: location.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let partSize = ((try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            var rangeStart: Int64?
+            if let contentRange = (downloadTask.response as? HTTPURLResponse)?
+                .value(forHTTPHeaderField: "Content-Range"),
+               let dash = contentRange.firstIndex(of: "-") {
+                let digits = contentRange[..<dash].filter { $0.isNumber }
+                rangeStart = Int64(digits)
+            }
+            if locationSize == expected {
+                // 整文件（200 全量 / resumeData 续传完成）：直接覆盖
                 try? fm.removeItem(at: part)
                 try fm.moveItem(at: location, to: part)
-            }
-            let expected = KokoroPack.files.first { $0.name == name }?.size ?? 0
-            let actual = (try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber
-            if actual?.int64Value == expected {
-                try? fm.removeItem(at: dest)
-                try fm.moveItem(at: part, to: dest)
-            } else if (actual?.int64Value ?? 0) > expected {
+            } else if status == 206, partSize > 0, locationSize > 0,
+                      partSize + locationSize <= expected {
+                if rangeStart == partSize {
+                    // Range 续传片段，偏移核对一致：拼到 .part 后面
+                    let handle = try FileHandle(forWritingTo: part)
+                    try handle.seekToEnd()
+                    let data = try Data(contentsOf: location)
+                    try handle.write(contentsOf: data)
+                    try handle.close()
+                } else {
+                    try? fm.removeItem(at: part)
+                    moveError = "服务器续传位置对不上，已清掉这个文件，点继续下载重新下它。"
+                }
+            } else if locationSize > 0, locationSize < expected {
+                // 从头下的部分内容（206 起始 0 / 200 中断）：留作 .part 下次 Range 续
+                try? fm.removeItem(at: part)
+                try fm.moveItem(at: location, to: part)
+            } else {
                 try? fm.removeItem(at: part)
                 moveError = "下载的文件大小不对，已清掉重下。"
             }
-            // actual < expected：保留 .part，由完成回调走续传重试
+            if moveError == nil {
+                let actual = (try? fm.attributesOfItem(atPath: part.path))?[.size] as? NSNumber
+                if actual?.int64Value == expected {
+                    try? fm.removeItem(at: dest)
+                    try fm.moveItem(at: part, to: dest)
+                } else if (actual?.int64Value ?? 0) > expected {
+                    try? fm.removeItem(at: part)
+                    moveError = "下载的文件大小不对，已清掉重下。"
+                }
+                // actual < expected：保留 .part，由完成回调走续传重试
+            }
         } catch {
             moveError = "保存下载文件失败：\(error.localizedDescription)"
         }
@@ -404,8 +475,16 @@ extension KokoroPackDownloader: URLSessionDownloadDelegate {
         let nsError = error as NSError
         // 主动暂停/取消的回调忽略；其余错误如实提示（.part 保留可续传）
         if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return }
+        // 网络中断时系统可能附带 resumeData，存下来点继续真续传，不重下当前文件
+        let errorResumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        let failedFileName = task.taskDescription ?? ""
         Task { @MainActor [weak self] in
             guard let self, self.phase == .downloading, !self.cancelRequested else { return }
+            if let errorResumeData, !failedFileName.isEmpty {
+                self.resumeData = errorResumeData
+                self.resumeFileName = failedFileName
+                self.pausedBytesFloor = self.downloadedBytes
+            }
             self.phase = .failed("下载失败：\(error.localizedDescription)。已下部分保留着，换个网络或下载源再继续。")
             self.refreshDownloadedBytes()
         }
