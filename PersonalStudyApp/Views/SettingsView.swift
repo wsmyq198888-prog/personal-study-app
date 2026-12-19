@@ -22,6 +22,7 @@ struct SettingsView: View {
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
     @AppStorage(AgentSettingsKeys.enabled) private var agentEnabled = true
     @AppStorage(AgentSettingsKeys.autoOrganize) private var agentAutoOrganize = true
+    @AppStorage(AgentSettingsKeys.autoBank) private var agentAutoBank = true
     @AppStorage(AgentSettingsKeys.briefing) private var agentBriefing = true
     @AppStorage(AgentSettingsKeys.proactiveReminder) private var agentProactiveReminder = true
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
@@ -397,6 +398,8 @@ struct SettingsView: View {
                     Toggle("启用学习助手", isOn: $agentEnabled)
                     Toggle("导入后自动整理", isOn: $agentAutoOrganize)
                         .disabled(!agentEnabled)
+                    Toggle("整理后自动进题库+知识库", isOn: $agentAutoBank)
+                        .disabled(!agentEnabled || !agentAutoOrganize)
                     Toggle("今日简报", isOn: $agentBriefing)
                         .disabled(!agentEnabled)
                     Toggle("主动提醒（助手口吻）", isOn: $agentProactiveReminder)

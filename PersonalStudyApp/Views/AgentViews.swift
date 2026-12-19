@@ -305,14 +305,16 @@ struct AgentMistakeIntakeView: View {
 struct AgentStatusCard: View {
     @EnvironmentObject private var database: AppDatabase
     @ObservedObject private var center = AgentCenter.shared
+    @ObservedObject private var bankCenter = AgentBankCenter.shared
     @State private var pendingCount: Int = 0
 
     private var visibleJobs: [AgentJob] {
         center.jobs.filter { $0.isRunning || $0.isFailed }
+            + bankCenter.jobs.filter { $0.isRunning || $0.isFailed }
     }
 
     private var hasContent: Bool {
-        !center.lastMessage.isEmpty || !visibleJobs.isEmpty || pendingCount > 0
+        !center.lastMessage.isEmpty || !bankCenter.lastMessage.isEmpty || !visibleJobs.isEmpty || pendingCount > 0
     }
 
     var body: some View {
@@ -325,6 +327,13 @@ struct AgentStatusCard: View {
                                 .foregroundStyle(.secondary)
                             Text("学习助手")
                                 .font(.headline)
+                        }
+
+                        if !bankCenter.lastMessage.isEmpty {
+                            Text(bankCenter.lastMessage)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if !center.lastMessage.isEmpty {
@@ -381,7 +390,11 @@ struct AgentStatusCard: View {
 
             if job.isFailed {
                 Button {
-                    center.retryJob(database: database, job: job)
+                    if job.kind.hasPrefix("bank") {
+                        bankCenter.retryJob(database: database, job: job)
+                    } else {
+                        center.retryJob(database: database, job: job)
+                    }
                 } label: {
                     Text("重试")
                         .font(.caption)
@@ -391,7 +404,11 @@ struct AgentStatusCard: View {
             }
             if job.isRunning && !job.isFailed {
                 Button {
-                    center.cancelJob(job.id)
+                    if job.kind.hasPrefix("bank") {
+                        bankCenter.cancelJob(job.id)
+                    } else {
+                        center.cancelJob(job.id)
+                    }
                 } label: {
                     Text("取消")
                         .font(.caption)

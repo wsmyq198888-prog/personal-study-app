@@ -24,6 +24,7 @@ struct AgentBankView: View {
     @State private var knowledge: [KnowledgeBaseEntry] = []
     @State private var stats: (questions: Int, knowledge: Int, due: Int) = (0, 0, 0)
     @State private var showPractice = false
+    @State private var unbuiltCount = 0
 
     enum Segment: String, CaseIterable {
         case questions = "题库"
@@ -89,6 +90,12 @@ struct AgentBankView: View {
             .onChange(of: segment) { _, _ in
                 reload()
             }
+            .onChange(of: bankCenter.dataRevision) { _, _ in
+                reload()
+            }
+            .onChange(of: database.dataVersion) { _, _ in
+                reload()
+            }
         }
     }
 
@@ -144,6 +151,17 @@ struct AgentBankView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
+                }
+
+                if unbuiltCount > 0 && !bankCenter.jobs.contains(where: { $0.isRunning }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray.and.arrow.down.fill")
+                            .foregroundStyle(.orange)
+                        Text("有 \(unbuiltCount) 份资料还没进题库+知识库，点上面按钮一键从已有资料建库。之后新导入的资料整理完会自动进库。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
         }
@@ -246,6 +264,13 @@ struct AgentBankView: View {
                         .font(.caption)
                         .buttonStyle(.borderless)
                     }
+                    if job.isFailed {
+                        Button("重试") {
+                            bankCenter.retryJob(database: database, job: job)
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                    }
                 }
 
                 Text(job.statusText)
@@ -269,7 +294,9 @@ struct AgentBankView: View {
                 emptyState(
                     title: "题库还没有内容",
                     systemImage: "tray",
-                    message: "点击上方「让 Agent 建题库+知识库」，从错题和教辅资料中自动建立题库。"
+                    message: unbuiltCount > 0
+                        ? "你已有 \(unbuiltCount) 份资料还没提取。点下方按钮一键从已有资料建库；之后新导入的资料整理完会自动进库，不用再手动点。"
+                        : "先在资料页导入教辅，或录入错题，整理完成后会自动进题库；也可以点下方按钮从已有资料建库。"
                 )
             } else {
                 LazyVStack(spacing: 10) {
@@ -288,7 +315,9 @@ struct AgentBankView: View {
                 emptyState(
                     title: "知识库还没有内容",
                     systemImage: "books.vertical",
-                    message: "让 Agent 从教辅资料中提取单元、小结与知识条目。"
+                    message: unbuiltCount > 0
+                        ? "你已有 \(unbuiltCount) 份资料还没提取。点下方按钮一键建库，知识会按单元、小结分科整理；之后新导入的资料整理完会自动进库。"
+                        : "先在资料页导入教辅，整理完成后会自动按单元、小结进知识库；也可以点下方按钮从已有资料建库。"
                 )
             } else {
                 knowledgeList
@@ -437,6 +466,17 @@ struct AgentBankView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+
+                Button {
+                    bankCenter.enqueueBuildAll(database: database)
+                } label: {
+                    Label("一键从已有资料建库", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(PressableButtonStyle())
+                .disabled(bankCenter.jobs.contains(where: { $0.isRunning }))
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 16)
@@ -447,6 +487,7 @@ struct AgentBankView: View {
         questions = database.fetchBankQuestions(subject: selectedSubject, searchText: searchText)
         knowledge = database.fetchKnowledgeBase(subject: selectedSubject, searchText: searchText)
         stats = bankCenter.bankStats(database: database)
+        unbuiltCount = bankCenter.unbuiltMaterialCount(database: database)
     }
 }
 

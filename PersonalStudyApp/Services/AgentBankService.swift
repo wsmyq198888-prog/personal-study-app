@@ -14,6 +14,8 @@ final class AgentBankCenter: ObservableObject {
 
     @Published var jobs: [AgentJob] = []
     @Published var lastMessage: String = ""
+    /// 入库后递增，题库页监听后即时刷新列表
+    @Published var dataRevision: Int = 0
 
     private var tasks: [String: Task<Void, Never>] = [:]
     private var cancelledJobs: Set<String> = []
@@ -40,6 +42,76 @@ final class AgentBankCenter: ObservableObject {
             await self.runBuildAll(jobId: jobId, database: database)
         }
         tasks[jobId] = task
+    }
+
+    /// 资料整理完成后自动调用：只提取这一份资料进题库+知识库
+    func enqueueBuildMaterial(database: AppDatabase, materialId: String) {
+        if jobs.contains(where: { $0.kind == "bank-material" && $0.targetId == materialId && $0.isRunning }) {
+            return
+        }
+        let jobId = UUID().uuidString
+        jobs.insert(AgentJob(id: jobId, kind: "bank-material", targetId: materialId,
+                             title: "进题库+知识库", statusText: "排队中…",
+                             isRunning: true, isFailed: false), at: 0)
+        cancelledJobs.remove(jobId)
+        let task = Task { [weak self, weak database] in
+            guard let self, let database else { return }
+            await self.runBuildMaterial(jobId: jobId, database: database, materialId: materialId)
+        }
+        tasks[jobId] = task
+    }
+
+    func retryJob(database: AppDatabase, job: AgentJob) {
+        jobs.removeAll { $0.id == job.id }
+        if job.kind == "bank-material" {
+            enqueueBuildMaterial(database: database, materialId: job.targetId)
+        } else {
+            enqueueBuildAll(database: database)
+        }
+    }
+
+    /// 已有资料里还没进过题库/知识库的份数（空状态主动提示用）
+    func unbuiltMaterialCount(database: AppDatabase) -> Int {
+        (try? database.agentRead { db in
+            try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM materials m
+                WHERE NOT EXISTS (SELECT 1 FROM question_bank q WHERE q.sourceMaterialId = m.id)
+                  AND NOT EXISTS (SELECT 1 FROM knowledge_base k WHERE k.sourceMaterialId = m.id)
+                """) ?? 0
+        }) ?? 0
+    }
+
+    private func runBuildMaterial(jobId: String, database: AppDatabase, materialId: String) async {
+        defer { tasks[jobId] = nil; cancelledJobs.remove(jobId) }
+        do {
+            try checkCancelled(jobId)
+            let config = AIConfig.load()
+            guard config.isConfigured else {
+                let msg = "还没配置 AI 密钥，资料已保存，配置后点重试就能进题库+知识库"
+                updateJob(id: jobId, statusText: msg, isRunning: false, isFailed: true)
+                lastMessage = msg
+                return
+            }
+            let fetched: Material? = try database.agentRead { db in try Material.fetchOne(db, key: materialId) }
+            guard let material = fetched else { throw AgentError.missingMaterial }
+            updateJob(id: jobId, statusText: "提取《\(material.title)》的习题与知识…", isRunning: true, isFailed: false)
+            let result = try await buildFromMaterial(jobId: jobId, database: database, material: material, config: config)
+            dataRevision += 1
+            database.bumpDataVersion()
+            // 详解只补一小批，不卡提取；剩下的下次建库或手动建库时补
+            updateJob(id: jobId, statusText: "补详解（最多 10 道）…", isRunning: true, isFailed: false)
+            let explained = (try? await explainEmptyQuestions(jobId: jobId, database: database, config: config, maxTotal: 10)) ?? 0
+            dataRevision += 1
+            database.bumpDataVersion()
+            updateJob(id: jobId, statusText: "完成：题库 +\(result.questions) 道，知识库 +\(result.knowledge) 条", isRunning: false, isFailed: false)
+            lastMessage = "《\(material.title)》已进库：题库新增 \(result.questions) 道，知识库新增 \(result.knowledge) 条，详解补了 \(explained) 道。"
+        } catch is CancellationError {
+            updateJob(id: jobId, statusText: "已取消", isRunning: false, isFailed: false)
+        } catch {
+            let msg = chineseErrorMessage(error)
+            updateJob(id: jobId, statusText: "失败：\(msg)，可点重试", isRunning: false, isFailed: true)
+            lastMessage = "进题库+知识库失败：\(msg)"
+        }
     }
 
     func cancelJob(_ id: String) {
@@ -135,6 +207,8 @@ final class AgentBankCenter: ObservableObject {
                         )
                         addedQuestions += result.questions
                         addedKnowledge += result.knowledge
+                        dataRevision += 1
+                        database.bumpDataVersion()
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -150,12 +224,15 @@ final class AgentBankCenter: ObservableObject {
                 explained = try await explainEmptyQuestions(
                     jobId: jobId,
                     database: database,
-                    config: config
+                    config: config,
+                    maxTotal: 30
                 )
             }
 
             try checkCancelled(jobId)
             updateJob(id: jobId, statusText: "完成", isRunning: false, isFailed: false)
+            dataRevision += 1
+            database.bumpDataVersion()
             lastMessage = "完成：新增题库 \(addedQuestions) 道，知识库 \(addedKnowledge) 条，AI 详解 \(explained) 道，失败资料 \(failedMaterials) 份。"
         } catch is CancellationError {
             updateJob(id: jobId, statusText: "已取消", isRunning: false, isFailed: false)
@@ -243,23 +320,61 @@ final class AgentBankCenter: ObservableObject {
         let pages = database.fetchPages(materialId: material.id)
         guard !pages.isEmpty else { return (0, 0) }
 
-        var pageText = pages.map { page -> String in
-            let body = [page.correctedText, page.ocrText, page.latexText]
-                .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
-            return "【第\(page.pageIndex)页】\n\(body)"
+        // 分块提取：每块约 6000 字，8 页小资料一次跑完，长资料也不截断丢页
+        var chunks: [[MaterialPage]] = []
+        var current: [MaterialPage] = []
+        var currentCount = 0
+        for page in pages {
+            let body = pageBody(page)
+            if body.isEmpty { continue }
+            if !current.isEmpty && currentCount + body.count > 6000 {
+                chunks.append(current); current = []; currentCount = 0
+            }
+            current.append(page); currentCount += body.count
+        }
+        if !current.isEmpty { chunks.append(current) }
+        guard !chunks.isEmpty else { return (0, 0) }
+
+        var totalQuestions = 0
+        var totalKnowledge = 0
+        for (index, chunk) in chunks.enumerated() {
+            try checkCancelled(jobId)
+            if chunks.count > 1 {
+                updateJob(id: jobId, statusText: "提取《\(material.title)》第 \(index + 1)/\(chunks.count) 块…", isRunning: true, isFailed: false)
+            }
+            let result = try await extractChunk(jobId: jobId, database: database, material: material, pages: chunk, config: config)
+            totalQuestions += result.questions
+            totalKnowledge += result.knowledge
+            dataRevision += 1
+            database.bumpDataVersion()
+        }
+        return (totalQuestions, totalKnowledge)
+    }
+
+    private func pageBody(_ page: MaterialPage) -> String {
+        [page.correctedText, page.ocrText, page.latexText]
+            .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? ""
+    }
+
+    private func extractChunk(
+        jobId: String,
+        database: AppDatabase,
+        material: Material,
+        pages: [MaterialPage],
+        config: AIConfig
+    ) async throws -> (questions: Int, knowledge: Int) {
+        // 页码标注与 pageIndex 对齐：第 N 页对应 pageIndex=N-1，避免模型差一位丢页
+        let pageText = pages.map { page in
+            "【第\(page.pageIndex + 1)页 pageIndex=\(page.pageIndex)】\n\(pageBody(page))"
         }.joined(separator: "\n\n")
 
-        if pageText.count > 8000 {
-            pageText = String(pageText.prefix(8000))
-        }
-
         let prompt = """
-        你是教辅资料结构化提取助手。请从资料文本中提取例题与知识条目。
+        你是教辅资料结构化提取助手。请从资料文本中提取全部例题、习题与知识条目。
         只输出合法 JSON，不要 Markdown，不要解释。格式：
         {"questions":[{"questionText":"","unit":"","chapter":"","knowledgePoints":[],"difficulty":3,"pageIndex":0}],"knowledge":[{"unit":"","section":"","title":"","content":"","knowledgePoints":[],"pageIndex":0}]}
         规则：
-        1. 例题尽量完整提取，pageIndex 必须来自文本中的【第N页】的 N，不得编造。
-        2. 知识条目严格按单元/小结组织。
+        1. 例题和习题尽量完整提取（包括课后练习、思考题），pageIndex 必须照抄文本标注里的 pageIndex 数值，不得编造。
+        2. 知识条目严格按单元/小结组织，重点内容整理成条目，不要漏掉正文知识点。
         3. 科目：\(material.subjectRaw)；年级：\(material.grade)；标题：\(material.title)。
         资料文本：
         \(pageText)
@@ -298,6 +413,13 @@ final class AgentBankCenter: ObservableObject {
         for page in pages {
             pageByIndex[page.pageIndex] = page
         }
+        // 模型偶尔按 1 开始数页码：越界时尝试减一对齐，仍越界才丢弃
+        func normalize(_ raw: Int?) -> Int? {
+            guard let raw else { return nil }
+            if validPageIndexes.contains(raw) { return raw }
+            if validPageIndexes.contains(raw - 1) { return raw - 1 }
+            return nil
+        }
 
         var addedQuestions = 0
         var addedKnowledge = 0
@@ -306,9 +428,7 @@ final class AgentBankCenter: ObservableObject {
             try checkCancelled(jobId)
 
             let text = (item.questionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty,
-                  let pageIndex = item.pageIndex,
-                  validPageIndexes.contains(pageIndex) else {
+            guard !text.isEmpty, let pageIndex = normalize(item.pageIndex) else {
                 continue
             }
 
@@ -359,8 +479,7 @@ final class AgentBankCenter: ObservableObject {
         for item in payload.knowledge ?? [] {
             try checkCancelled(jobId)
 
-            guard let pageIndex = item.pageIndex,
-                  validPageIndexes.contains(pageIndex) else {
+            guard let pageIndex = normalize(item.pageIndex) else {
                 continue
             }
 
@@ -405,17 +524,19 @@ final class AgentBankCenter: ObservableObject {
     private func explainEmptyQuestions(
         jobId: String,
         database: AppDatabase,
-        config: AIConfig
+        config: AIConfig,
+        maxTotal: Int = 10
     ) async throws -> Int {
         var total = 0
 
         for round in 1...10 {
+            if total >= maxTotal { break }
             try checkCancelled(jobId)
 
             let questions = try database.agentRead { db in
                 try BankQuestion.fetchAll(
                     db,
-                    sql: "SELECT * FROM question_bank WHERE explanationText IS NULL OR explanationText = '' ORDER BY createdAt ASC LIMIT 10"
+                    sql: "SELECT * FROM question_bank WHERE explanationText IS NULL OR explanationText = '' ORDER BY createdAt ASC LIMIT \(max(1, min(10, maxTotal - total)))"
                 )
             }
             if questions.isEmpty { break }
@@ -564,6 +685,16 @@ private struct ExtractedQuestion: Decodable {
     let knowledgePoints: [String]?
     let difficulty: Int?
     let pageIndex: Int?
+    private enum CodingKeys: String, CodingKey { case questionText, unit, chapter, knowledgePoints, difficulty, pageIndex }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        questionText = try? c.decode(String.self, forKey: .questionText)
+        unit = try? c.decode(String.self, forKey: .unit)
+        chapter = try? c.decode(String.self, forKey: .chapter)
+        knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values
+        difficulty = (try? c.decode(FlexInt.self, forKey: .difficulty))?.value
+        pageIndex = (try? c.decode(FlexInt.self, forKey: .pageIndex))?.value
+    }
 }
 
 private struct ExtractedKnowledge: Decodable {
@@ -573,6 +704,16 @@ private struct ExtractedKnowledge: Decodable {
     let content: String?
     let knowledgePoints: [String]?
     let pageIndex: Int?
+    private enum CodingKeys: String, CodingKey { case unit, section, title, content, knowledgePoints, pageIndex }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        unit = try? c.decode(String.self, forKey: .unit)
+        section = try? c.decode(String.self, forKey: .section)
+        title = try? c.decode(String.self, forKey: .title)
+        content = try? c.decode(String.self, forKey: .content)
+        knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values
+        pageIndex = (try? c.decode(FlexInt.self, forKey: .pageIndex))?.value
+    }
 }
 
 private struct ExplainPayload: Decodable {

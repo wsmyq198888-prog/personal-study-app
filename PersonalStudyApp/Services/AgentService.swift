@@ -7,6 +7,7 @@ import Combine
 enum AgentSettingsKeys {
     static let enabled = "agent.enabled"
     static let autoOrganize = "agent.autoOrganize"
+    static let autoBank = "agent.autoBank"
     static let briefing = "agent.briefing"
     static let proactiveReminder = "agent.proactiveReminder"
 }
@@ -18,6 +19,10 @@ extension UserDefaults {
 
     var agentAutoOrganize: Bool {
         object(forKey: AgentSettingsKeys.autoOrganize) == nil ? true : bool(forKey: AgentSettingsKeys.autoOrganize)
+    }
+
+    var agentAutoBank: Bool {
+        object(forKey: AgentSettingsKeys.autoBank) == nil ? true : bool(forKey: AgentSettingsKeys.autoBank)
     }
 }
 
@@ -124,7 +129,7 @@ struct FlexStringArray: Decodable {
     }
 }
 
-private struct FlexInt: Decodable {
+struct FlexInt: Decodable {
     let value: Int?
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -323,6 +328,10 @@ final class AgentCenter: ObservableObject {
             guard let self else { return }
             do {
                 try await self.runMaterialJob(jobId: jobId, database: database, materialId: materialId, config: config)
+                // 整理完成后自动串联题库+知识库提取，用户不用再手动点建库
+                if UserDefaults.standard.agentEnabled && UserDefaults.standard.agentAutoBank {
+                    AgentBankCenter.shared.enqueueBuildMaterial(database: database, materialId: materialId)
+                }
             } catch is CancellationError {
                 self.updateJob(jobId, statusText: "已取消", running: false, failed: false)
                 self.upsertTask(database: database, kind: "material", targetId: materialId,
