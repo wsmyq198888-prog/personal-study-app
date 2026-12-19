@@ -257,6 +257,7 @@ struct MistakesView: View {
 
     private func mistakeCard(_ mistake: Mistake) -> some View {
         let subjectColor = AppTheme.subjectColor(mistake.subject, colorScheme)
+        let knowledge = joinedDetail(mistake.knowledgePoints)
 
         return GlassCard(radius: 20, glow: subjectColor.opacity(0.25)) {
             VStack(alignment: .leading, spacing: 10) {
@@ -281,10 +282,10 @@ struct MistakesView: View {
                         )
                     }
 
-                    if !isBlank(mistake.knowledgePoints) {
+                    if !knowledge.isEmpty {
                         detailRow(
                             icon: "lightbulb.fill",
-                            text: mistake.knowledgePoints.trimmingCharacters(in: .whitespacesAndNewlines)
+                            text: knowledge
                         )
                     }
                 }
