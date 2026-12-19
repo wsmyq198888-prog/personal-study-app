@@ -22,6 +22,11 @@ private struct MistakePayload: Identifiable {
     let materialId: String?
 }
 
+private struct CardPayload: Identifiable {
+    let id = UUID()
+    let card: KnowledgeCard
+}
+
 private struct ChatMessage: Identifiable {
     enum Role {
         case user
@@ -38,6 +43,8 @@ private struct ChatMessage: Identifiable {
     var cached: Bool
     var usage: AIUsageInfo?
     var errorText: String?
+    var citations: [RetrievedChunk] = []
+    var retrievalNote: String?
 
     init(id: UUID = UUID(),
          role: Role,
@@ -91,12 +98,29 @@ struct AskAIView: View {
     @State private var previewItem: ImagePreviewItem?
     @State private var mistakePayload: MistakePayload?
     @State private var copiedId: UUID?
+    @State private var useMaterialSearch: Bool = false
+    @State private var pendingChunks: [RetrievedChunk] = []
+    @State private var showNoResultDialog: Bool = false
+    @State private var cardPayload: CardPayload?
+    @State private var citationPreview: RetrievedChunk?
+    @State private var pendingSendText: String = ""
+    @State private var pendingSendImage: Data?
 
     private var canSend: Bool {
         guard config.isConfigured else { return false }
         if !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if pendingImageData != nil { return true }
         return false
+    }
+
+    private var scopeText: String {
+        if let material = selectedMaterial {
+            return material.title
+        }
+        if let subject = selectedSubject {
+            return subject.rawValue + "资料"
+        }
+        return "全部资料"
     }
 
     var body: some View {
@@ -149,8 +173,26 @@ struct AskAIView: View {
         .sheet(isPresented: $showMaterialPicker) {
             MaterialPickerSheet(onPick: { material in
                 selectedMaterial = material
+                useMaterialSearch = true
                 showMaterialPicker = false
             })
+        }
+        .sheet(item: $cardPayload) { payload in
+            KnowledgeCardEditorView(prefill: payload.card) {
+                cardPayload = nil
+            }
+        }
+        .sheet(item: $citationPreview) { chunk in
+            CitationPageSheet(chunk: chunk)
+        }
+        .confirmationDialog("资料中没有找到相关内容", isPresented: $showNoResultDialog, titleVisibility: .visible) {
+            Button("纯 AI 回答") {
+                pendingChunks = []
+                appendAndStream()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("你的资料里没检索到相关片段。可以改个问法，或直接让 AI 回答（不带出处）。")
         }
         .sheet(item: $mistakePayload) { payload in
             SaveMistakeSheet(subject: payload.subject,
@@ -268,30 +310,51 @@ struct AskAIView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    showMaterialPicker = true
+                    useMaterialSearch.toggle()
+                    if useMaterialSearch {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                        Text(selectedMaterial?.title ?? "基于资料")
+                        Image(systemName: useMaterialSearch ? "checkmark.circle.fill" : "circle")
+                        Text("基于我的资料")
                             .lineLimit(1)
                     }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(selectedMaterial == nil ? Color.primary : AppTheme.accent(colorScheme))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(useMaterialSearch ? Color.white : Color.primary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .background(useMaterialSearch ? AnyShapeStyle(AppTheme.accent(colorScheme)) : AnyShapeStyle(.ultraThinMaterial), in: Capsule())
                 }
                 .buttonStyle(PressableButtonStyle())
 
-                if selectedMaterial != nil {
+                if useMaterialSearch {
                     Button {
-                        selectedMaterial = nil
+                        showMaterialPicker = true
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            Text(scopeText)
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppTheme.accent(colorScheme))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
+
+                    if selectedMaterial != nil {
+                        Button {
+                            selectedMaterial = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 Spacer(minLength: 0)
@@ -508,6 +571,40 @@ struct AskAIView: View {
                                     .foregroundStyle(.orange)
                             }
 
+                            if !message.citations.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("出处（点按看原页）")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(message.citations) { chunk in
+                                        Button {
+                                            citationPreview = chunk
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "doc.text")
+                                                    .font(.caption2)
+                                                Text("[\(chunk.id)]《\(chunk.materialTitle)》第\(chunk.pageNumber)页")
+                                                    .font(.caption.weight(.medium))
+                                                    .lineLimit(1)
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                            }
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(AppTheme.accent(colorScheme).opacity(0.10), in: Capsule())
+                                        }
+                                        .buttonStyle(PressableButtonStyle())
+                                    }
+                                }
+                            }
+
+                            if let note = message.retrievalNote, !note.isEmpty {
+                                Text(note)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+
                             if let usage = message.usage {
                                 Text(usageText(usage))
                                     .font(.caption2)
@@ -596,13 +693,18 @@ struct AskAIView: View {
             } label: {
                 Label("存错题", systemImage: "tray.and.arrow.down")
             }
+            Button {
+                openSaveCard(for: message)
+            } label: {
+                Label("存知识卡", systemImage: "rectangle.stack.badge.plus")
+            }
         }
         .font(.caption2)
         .labelStyle(.titleAndIcon)
         .buttonStyle(.plain)
         .foregroundStyle(.secondary)
         .lineLimit(1)
-        .minimumScaleFactor(0.8)
+        .minimumScaleFactor(0.62)
         .disabled(isGenerating)
     }
 
@@ -727,10 +829,34 @@ struct AskAIView: View {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || pendingImageData != nil else { return }
 
-        let userMessage = ChatMessage(role: .user, text: text, imageData: pendingImageData)
+        pendingSendText = text
+        pendingSendImage = pendingImageData
+
+        if useMaterialSearch && !text.isEmpty {
+            let chunks = database.retrieveMaterialChunks(
+                query: text,
+                subject: selectedMaterial == nil ? selectedSubject : nil,
+                materialId: selectedMaterial?.id,
+                limit: 6
+            )
+            if chunks.isEmpty {
+                showNoResultDialog = true
+                return
+            }
+            pendingChunks = chunks
+        } else {
+            pendingChunks = []
+        }
+        appendAndStream()
+    }
+
+    private func appendAndStream() {
+        let userMessage = ChatMessage(role: .user, text: pendingSendText, imageData: pendingSendImage)
         messages.append(userMessage)
         draftText = ""
         pendingImageData = nil
+        pendingSendText = ""
+        pendingSendImage = nil
         beginStreaming(useCache: true)
     }
 
@@ -739,6 +865,21 @@ struct AskAIView: View {
         guard config.isConfigured else {
             alertItem = AlertItem(text: "请先在设置中配置 AI 接口")
             return
+        }
+        if useMaterialSearch {
+            let lastQuestion = messages.last(where: { $0.role == .user })?.text ?? ""
+            if !lastQuestion.isEmpty {
+                pendingChunks = database.retrieveMaterialChunks(
+                    query: lastQuestion,
+                    subject: selectedMaterial == nil ? selectedSubject : nil,
+                    materialId: selectedMaterial?.id,
+                    limit: 6
+                )
+            } else {
+                pendingChunks = []
+            }
+        } else {
+            pendingChunks = []
         }
         messages.append(ChatMessage(role: .user, text: text, imageData: nil))
         beginStreaming(useCache: true)
@@ -753,12 +894,19 @@ struct AskAIView: View {
         guard messages.last?.role == .user else { return }
 
         let history = messages
-        let prompt = systemPromptText()
+        let chunks = pendingChunks
+        pendingChunks = []
+        let prompt = systemPromptText(chunks: chunks)
         let assistantId = UUID()
         let modelName = config.model
         let cfg = config
         let db = database
-        let contextId = selectedMaterial?.id ?? "chat"
+        let contextId: String
+        if !chunks.isEmpty {
+            contextId = "mat:" + chunks.map { $0.pageId }.joined(separator: ",")
+        } else {
+            contextId = selectedMaterial?.id ?? "chat"
+        }
 
         var payload: [AIChatMessage] = []
         payload.append(AIChatMessage(role: .system, text: prompt, imageData: nil))
@@ -785,7 +933,7 @@ struct AskAIView: View {
             do {
                 let stream = AIService.streamChat(config: cfg,
                                                   messages: payload,
-                                                  purpose: "ask",
+                                                  purpose: chunks.isEmpty ? "ask" : "ask-material",
                                                   contextId: contextId,
                                                   useCache: useCache,
                                                   database: db)
@@ -801,7 +949,11 @@ struct AskAIView: View {
                     case .finished(let usage, let cached):
                         let capturedUsage = usage
                         let capturedCached = cached
+                        let validated = Self.validateCitations(text: accumulated, chunks: chunks)
                         updateMessage(assistantId) { msg in
+                            msg.text = validated.text
+                            msg.citations = validated.citations
+                            msg.retrievalNote = validated.note
                             msg.usage = capturedUsage
                             msg.cached = capturedCached
                             msg.isStreaming = false
@@ -869,6 +1021,16 @@ struct AskAIView: View {
             messages.removeLast()
         }
         guard messages.last?.role == .user else { return }
+        if useMaterialSearch, let question = messages.last?.text, !question.isEmpty {
+            pendingChunks = database.retrieveMaterialChunks(
+                query: question,
+                subject: selectedMaterial == nil ? selectedSubject : nil,
+                materialId: selectedMaterial?.id,
+                limit: 6
+            )
+        } else {
+            pendingChunks = []
+        }
         beginStreaming(useCache: false)
     }
 
@@ -927,7 +1089,23 @@ struct AskAIView: View {
 
     // MARK: - System Prompt
 
-    private func systemPromptText() -> String {
+    private func systemPromptText(chunks: [RetrievedChunk]) -> String {
+        if !chunks.isEmpty {
+            var prompt = AIService.systemPrompt(mode: mode,
+                                                subject: selectedSubject,
+                                                materialTitle: nil,
+                                                materialContext: nil)
+            prompt += "\n\n下面是从学生资料中检索到的片段，每段有唯一编号："
+            for chunk in chunks {
+                prompt += "\n[\(chunk.id)]《\(chunk.materialTitle)》第\(chunk.pageNumber)页：\(chunk.text)"
+            }
+            prompt += "\n\n引用规则（必须严格遵守）："
+            prompt += "\n1. 凡依据上面片段得出的内容，在句末标注对应编号，如 [S1]；只能引用上面出现过的编号，禁止编造编号、资料名和页码。"
+            prompt += "\n2. 片段里没有的内容，先明说「资料中没有找到」，再补充讲解并标注「AI 补充」。"
+            prompt += "\n3. 不要复述片段原文大段内容，用自己的话讲清。"
+            return prompt
+        }
+
         var title: String?
         var context: String?
 
@@ -957,6 +1135,62 @@ struct AskAIView: View {
                                       subject: selectedSubject,
                                       materialTitle: title,
                                       materialContext: context)
+    }
+
+    // MARK: - Citations & Cards
+
+    /// 出处校验：只保留真实存在的片段编号，编造的编号标记一律剔除、不显示出处
+    private static func validateCitations(text: String, chunks: [RetrievedChunk]) -> (text: String, citations: [RetrievedChunk], note: String?) {
+        guard !chunks.isEmpty else { return (text, [], nil) }
+        let validIds = Set(chunks.map { $0.id })
+        var citedIds: [String] = []
+        var cleaned = text
+        if let regex = try? NSRegularExpression(pattern: "\\[(S\\d+)\\]") {
+            let nsText = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            for match in matches where match.numberOfRanges > 1 {
+                let cid = nsText.substring(with: match.range(at: 1))
+                if validIds.contains(cid), !citedIds.contains(cid) {
+                    citedIds.append(cid)
+                }
+            }
+            // 剔除不存在的编号标记
+            var result = ""
+            var lastEnd = 0
+            for match in matches where match.numberOfRanges > 1 {
+                let cid = nsText.substring(with: match.range(at: 1))
+                if !validIds.contains(cid) {
+                    result += nsText.substring(with: NSRange(location: lastEnd, length: match.range.location - lastEnd))
+                    lastEnd = match.range.location + match.range.length
+                }
+            }
+            result += nsText.substring(from: lastEnd)
+            cleaned = result
+        }
+        let citations = citedIds.compactMap { cid in chunks.first(where: { $0.id == cid }) }
+        let note: String? = citations.isEmpty ? "本次回答未引用资料出处，请注意核对。" : nil
+        return (cleaned, citations, note)
+    }
+
+    private func openSaveCard(for message: ChatMessage) {
+        guard let index = messages.firstIndex(where: { $0.id == message.id }) else { return }
+        let previousUser = messages[..<index].last(where: { $0.role == .user })
+        let question = previousUser?.text ?? ""
+        let subject = selectedSubject ?? Subject.math
+        let titleSource = question.isEmpty ? "知识卡" : question
+        var card = KnowledgeCard(
+            subjectRaw: subject.rawValue,
+            title: String(titleSource.prefix(30)),
+            front: question,
+            back: message.text
+        )
+        if let first = message.citations.first {
+            card.sourceMaterialId = first.materialId
+            card.sourcePageId = first.pageId
+        } else if let material = selectedMaterial {
+            card.sourceMaterialId = material.id
+        }
+        cardPayload = CardPayload(card: card)
     }
 
     // MARK: - Attachments
@@ -1069,6 +1303,76 @@ struct AskAIView: View {
             cg.scaleBy(x: scale, y: -scale)
             page.draw(with: .mediaBox, to: cg)
             cg.restoreGState()
+        }
+    }
+}
+// MARK: - 出处原页
+
+struct CitationPageSheet: View {
+    let chunk: RetrievedChunk
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var zoomImage: UIImage?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AuroraBackground().ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        GlassCard(radius: 20, padding: 16, level: .hero,
+                                  glow: AppTheme.subjectColor(Subject(rawValue: chunk.subjectRaw) ?? .chinese, colorScheme)) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("[\(chunk.id)]《\(chunk.materialTitle)》")
+                                    .font(.headline)
+                                Text("第 \(chunk.pageNumber) 页 · \(chunk.subjectRaw)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
+                        if !chunk.imagePath.isEmpty, let image = ImageStore.loadImage(fileName: chunk.imagePath) {
+                            Image(uiImage: image)
+                                .resizable()
+                                .scaledToFit()
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                )
+                                .onTapGesture { zoomImage = image }
+                            Text("点按图片放大")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        GlassCard(radius: 18, padding: 16, level: .regular) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("引用片段")
+                                    .font(.subheadline.weight(.semibold))
+                                LatexTextView(text: chunk.text, fontSize: 15)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("出处原页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .fullScreenCover(isPresented: Binding(get: { zoomImage != nil },
+                                                  set: { if !$0 { zoomImage = nil } })) {
+                if let image = zoomImage {
+                    ZoomImageView(image: image)
+                }
+            }
         }
     }
 }

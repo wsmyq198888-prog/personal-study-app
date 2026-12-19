@@ -343,6 +343,7 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
     var knowledgePointsJSON: String = "[]"
     var sourceMaterialId: String?
     var sourcePageId: String?
+    var sourceMistakeId: String?
     var masteryRaw: String = MasteryStatus.notMastered.rawValue
     var intervalDays: Int = 1
     var nextReviewDate: Date = Date()
@@ -360,6 +361,7 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         knowledgePointsJSON: String = "[]",
         sourceMaterialId: String? = nil,
         sourcePageId: String? = nil,
+        sourceMistakeId: String? = nil,
         masteryRaw: String = MasteryStatus.notMastered.rawValue,
         intervalDays: Int = 1,
         nextReviewDate: Date = Date(),
@@ -376,6 +378,7 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         self.knowledgePointsJSON = knowledgePointsJSON
         self.sourceMaterialId = sourceMaterialId
         self.sourcePageId = sourcePageId
+        self.sourceMistakeId = sourceMistakeId
         self.masteryRaw = masteryRaw
         self.intervalDays = intervalDays
         self.nextReviewDate = nextReviewDate
@@ -383,6 +386,33 @@ struct KnowledgeCard: Codable, FetchableRecord, PersistableRecord, Identifiable,
         self.consecutiveCorrect = consecutiveCorrect
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    // 兼容旧备份（无 sourceMistakeId 字段）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.chinese.rawValue
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        front = try c.decodeIfPresent(String.self, forKey: .front) ?? ""
+        back = try c.decodeIfPresent(String.self, forKey: .back) ?? ""
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        sourceMaterialId = try c.decodeIfPresent(String.self, forKey: .sourceMaterialId)
+        sourcePageId = try c.decodeIfPresent(String.self, forKey: .sourcePageId)
+        sourceMistakeId = try c.decodeIfPresent(String.self, forKey: .sourceMistakeId)
+        masteryRaw = try c.decodeIfPresent(String.self, forKey: .masteryRaw) ?? MasteryStatus.notMastered.rawValue
+        intervalDays = try c.decodeIfPresent(Int.self, forKey: .intervalDays) ?? 1
+        nextReviewDate = try c.decodeIfPresent(Date.self, forKey: .nextReviewDate) ?? Date()
+        lastReviewDate = try c.decodeIfPresent(Date.self, forKey: .lastReviewDate)
+        consecutiveCorrect = try c.decodeIfPresent(Int.self, forKey: .consecutiveCorrect) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, subjectRaw, title, front, back, knowledgePointsJSON
+        case sourceMaterialId, sourcePageId, sourceMistakeId, masteryRaw
+        case intervalDays, nextReviewDate, lastReviewDate, consecutiveCorrect, createdAt, updatedAt
     }
 
     var subject: Subject {

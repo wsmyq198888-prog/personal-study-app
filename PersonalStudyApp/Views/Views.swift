@@ -64,6 +64,8 @@ struct TodayView: View {
     @State private var recentMistakes: [Mistake] = []
     @State private var showDailyReview = false
     @State private var hasSavedSession = false
+    @State private var cardCount = 0
+    @State private var weakPoints: [KnowledgePointStat] = []
 
     private var todayString: String {
         let formatter = DateFormatter()
@@ -161,6 +163,50 @@ struct TodayView: View {
                             .buttonStyle(.plain)
 
                             statCard(title: "资料", value: stats.materialTotal)
+                        }
+
+                        HStack(spacing: 10) {
+                            NavigationLink {
+                                KnowledgeCardsView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: "rectangle.stack")
+                                            .font(.title3)
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                        Text("知识卡")
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text(cardCount > 0 ? "\(cardCount) 张 · 翻卡自测" : "把要点做成卡片")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            NavigationLink {
+                                KnowledgePointsView()
+                            } label: {
+                                GlassCard(radius: 18, padding: 14, level: .regular) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Image(systemName: "target")
+                                            .font(.title3)
+                                            .foregroundStyle(AppTheme.accent(colorScheme))
+                                        Text("薄弱点")
+                                            .font(.headline)
+                                            .foregroundStyle(.primary)
+                                        Text(weakPoints.first.map { "最弱：\($0.name)" } ?? "知识点自动汇总")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         if stats.dueCount > 0 {
@@ -354,6 +400,8 @@ struct TodayView: View {
         streak = database.streakDays()
         nextReviewDate = database.nextUpcomingReviewDate()
         recentMistakes = database.recentMistakes(limit: 3)
+        cardCount = database.fetchKnowledgeCards(subject: nil, searchText: "").count
+        weakPoints = Array(database.knowledgePointStats(subject: nil).filter { $0.notMasteredCount > 0 }.prefix(3))
 
         let defaults = UserDefaults.standard
         let formatter = DateFormatter()
@@ -661,7 +709,14 @@ struct MistakesView: View {
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "搜索题目、章节、标签、知识点")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    NavigationLink {
+                        KnowledgePointsView()
+                    } label: {
+                        Image(systemName: "target")
+                    }
+                    .accessibilityLabel("知识点与薄弱点")
+
                     Button {
                         showEditor = true
                     } label: {

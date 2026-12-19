@@ -699,6 +699,7 @@ struct MistakeDetailView: View {
     @State private var mode: Int
     @State private var showEdit = false
     @State private var showRedo = false
+    @State private var showCardEditor = false
     @State private var showDelete = false
     @State private var zoomImage: UIImage? = nil
     @State private var errorMessage: String? = nil
@@ -728,6 +729,7 @@ struct MistakeDetailView: View {
                         mistakeQuestionCard
                         mistakeAnswerCards
                         mistakeRedoButton
+                        mistakeCardButton
                         mistakeLogsCard
                     }
                 }
@@ -766,6 +768,11 @@ struct MistakeDetailView: View {
         .sheet(isPresented: $showRedo) {
             MistakeRedoView(mistake: mistake) {
                 refresh()
+            }
+        }
+        .sheet(isPresented: $showCardEditor) {
+            KnowledgeCardEditorView(prefill: cardDraft) {
+                showCardEditor = false
             }
         }
         .sheet(isPresented: Binding(get: { zoomImage != nil },
@@ -899,6 +906,49 @@ struct MistakeDetailView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var cardDraft: KnowledgeCard {
+        var backParts: [String] = []
+        if !mistake.correctAnswer.isEmpty {
+            backParts.append("正确答案：\(mistake.correctAnswer)")
+        }
+        if !mistake.explanationText.isEmpty {
+            backParts.append(mistake.explanationText)
+        }
+        if !mistake.reflection.isEmpty {
+            backParts.append("反思：\(mistake.reflection)")
+        }
+        let title = mistake.knowledgePoints.first
+            ?? (mistake.chapter.isEmpty ? String(mistake.questionText.prefix(30)) : mistake.chapter)
+        var card = KnowledgeCard(
+            subjectRaw: mistake.subjectRaw,
+            title: title.isEmpty ? "知识卡" : title,
+            front: mistake.questionText,
+            back: backParts.joined(separator: "\n\n")
+        )
+        card.knowledgePoints = mistake.knowledgePoints
+        card.sourceMaterialId = mistake.sourceMaterialId
+        card.sourcePageId = mistake.sourcePageId
+        card.sourceMistakeId = mistake.id
+        return card
+    }
+
+    private var mistakeCardButton: some View {
+        Button {
+            showCardEditor = true
+        } label: {
+            Label("生成知识卡", systemImage: "rectangle.stack.badge.plus")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppTheme.accent(colorScheme))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme).opacity(0.12))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
     }
 
     private var mistakeRedoButton: some View {
