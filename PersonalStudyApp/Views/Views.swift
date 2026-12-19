@@ -61,6 +61,7 @@ struct TodayView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
+    @AppStorage(ReviewSettingsKeys.dailyMinutes) private var dailyMinutes = 30
 
     @State private var stats = TodayStats()
     @State private var materialCounts: [String: Int] = [:]

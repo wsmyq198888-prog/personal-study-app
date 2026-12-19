@@ -51,6 +51,113 @@ struct SettingsView: View {
                 .ignoresSafeArea()
 
             Form {
+                dataOverviewSection
+                backupSection
+                stabilitySection
+                optionalSection
+                aiSection
+                voiceSection
+                kokoroSection
+                voicePresetsSection
+                allVoicesSection
+                agentSection
+                dailyReviewSection
+                aboutSection
+            }
+            .scrollContentBackground(.hidden)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .dismissKeyboardOnBlankTap()
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
+        .tint(AppTheme.accent(colorScheme))
+        .onAppear {
+            refreshCounts()
+        }
+        .onChange(of: database.dataVersion) { _, _ in
+            refreshCounts()
+        }
+        .fileExporter(
+            isPresented: $showingExporter,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: BackupService.suggestedFileName()
+        ) { result in
+            exportDocument = nil
+
+            switch result {
+            case .success:
+                BackupReminder.markBackedUp()
+                DiagnosticLog.record(database: database, stage: "导出备份",
+                                     message: "备份已保存")
+                refreshCounts()
+                if !exportIntegrityText.isEmpty {
+                    showAlert(title: "备份完整性提示", message: exportIntegrityText)
+                    exportIntegrityText = ""
+                }
+            case .failure(let error):
+                if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
+                    return
+                }
+                showAlert(title: "操作失败", message: chineseErrorMessage(error))
+            }
+        }
+        .fileImporter(
+            isPresented: $showingImporter,
+            allowedContentTypes: [.json]
+        ) { result in
+            switch result {
+            case .success(let url):
+                pendingImportURL = url
+                let didAccess = url.startAccessingSecurityScopedResource()
+                defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    let integrity = BackupService.integritySummary(data)
+                    importIntegrityText = integrity.message
+                    DiagnosticLog.record(database: database, stage: "导入备份完整性校验",
+                                         errorType: integrity.isValid ? "" : "integrityFailed",
+                                         message: integrity.message)
+                } else {
+                    importIntegrityText = "备份文件读取失败，导入可能不成功。"
+                }
+                showingImportConfirmation = true
+            case .failure(let error):
+                showAlert(title: "操作失败", message: chineseErrorMessage(error))
+            }
+        }
+        .confirmationDialog(
+            importIntegrityText.isEmpty
+                ? "导入会覆盖当前全部数据，确定吗？"
+                : "导入会覆盖当前全部数据，确定吗？\n完整性校验：\(importIntegrityText)",
+            isPresented: $showingImportConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("导入", role: .destructive) {
+                performImport()
+            }
+            Button("取消", role: .cancel) {
+                pendingImportURL = nil
+            }
+        }
+        .alert(resultAlertTitle, isPresented: $showingResultAlert) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(resultAlertMessage)
+        }
+        .alert("通知权限未开启", isPresented: $showingNotificationDenied) {
+            Button("去系统设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("复习提醒需要通知权限。请在系统设置里允许「Sage」发送通知，再回来打开提醒。")
+        }
+    }
+
+    @ViewBuilder
+    private var dataOverviewSection: some View {
                 Section("数据概览") {
                     overviewRow(title: "资料数", systemName: "books.vertical.fill", color: AppTheme.accent(colorScheme), value: counts.materials)
                     overviewRow(title: "资料页数", systemName: "doc.on.doc.fill", color: .teal, value: counts.pages)
@@ -91,9 +198,9 @@ struct SettingsView: View {
                             LabeledContent {
                                 Text("\(max(0, monthlyBudgetCredits - monthCost.costCredits)) 积分")
                                     .monospacedDigit()
-                                    .foregroundStyle(monthCost.costCredits >= monthlyBudgetCredits * 4 / 5 ? Color.orange : Color.primary)
+                                    .foregroundStyle(budgetWarning ? Color.orange : Color.primary)
                             } label: {
-                                Text(monthCost.costCredits >= monthlyBudgetCredits ? "预算已用完" : (monthCost.costCredits >= monthlyBudgetCredits * 4 / 5 ? "预算快用完了" : "本月预算剩余"))
+                                Text(budgetLabel)
                             }
                         }
 
@@ -114,7 +221,10 @@ struct SettingsView: View {
                         }
                     }
                 }
+    }
 
+    @ViewBuilder
+    private var backupSection: some View {
                 Section("备份与恢复") {
                     if BackupReminder.needsReminder(hasData: counts.materials + counts.mistakes + counts.cards > 0) {
                         Label(BackupReminder.reminderText, systemImage: "exclamationmark.triangle.fill")
@@ -150,7 +260,10 @@ struct SettingsView: View {
                         Label("重签防丢指引（覆盖安装勿删 App）", systemImage: "shield.lefthalf.filled")
                     }
                 }
+    }
 
+    @ViewBuilder
+    private var stabilitySection: some View {
                 Section("稳定性与诊断") {
                     NavigationLink {
                         DiagnosticLogView()
@@ -166,7 +279,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var optionalSection: some View {
                 Section("可选增强（阶段4）") {
                     NavigationLink {
                         ThirdPartySettingsView()
@@ -192,7 +308,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var aiSection: some View {
                 Section("AI 接口") {
                     NavigationLink {
                         AISettingsView()
@@ -203,7 +322,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var voiceSection: some View {
                 Section("语音讲题") {
                     NavigationLink {
                         VoiceTestView()
@@ -228,9 +350,15 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var kokoroSection: some View {
                 KokoroPackSettingsSections()
+    }
 
+    @ViewBuilder
+    private var voicePresetsSection: some View {
                 Section("系统声音（十款预设，温柔为主）") {
                     ForEach(SageVoice.presets) { preset in
                         VoicePresetRow(preset: preset, isSelected: voicePresetId == preset.id) {
@@ -246,7 +374,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var allVoicesSection: some View {
                 Section("手机里的全部中文声音") {
                     let voices = SageVoice.chineseVoices
                     if voices.isEmpty {
@@ -305,7 +436,10 @@ struct SettingsView: View {
                         Label("打开系统设置下载声音", systemImage: "gearshape")
                     }
                 }
+    }
 
+    @ViewBuilder
+    private var agentSection: some View {
                 Section("学习助手 Agent") {
                     Toggle("启用学习助手", isOn: $agentEnabled)
                     Toggle("导入后自动整理", isOn: $agentAutoOrganize)
@@ -323,7 +457,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var dailyReviewSection: some View {
                 Section("每日复习") {
                     Stepper(value: $dailyLimit, in: 1...50) {
                         LabeledContent("每日复习数量") {
@@ -371,7 +508,10 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+    }
 
+    @ViewBuilder
+    private var aboutSection: some View {
                 Section("关于") {
                     LabeledContent("版本") {
                         Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0")
@@ -384,97 +524,16 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-            }
-            .scrollContentBackground(.hidden)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .dismissKeyboardOnBlankTap()
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.large)
-        .tint(AppTheme.accent(colorScheme))
-        .onAppear {
-            refreshCounts()
-        }
-        .onChange(of: database.dataVersion) { _, _ in
-            refreshCounts()
-        }
-        .fileExporter(
-            isPresented: $showingExporter,
-            document: exportDocument,
-            contentType: .json,
-            defaultFilename: BackupService.suggestedFileName()
-        ) { result in
-            exportDocument = nil
+    }
 
-            switch result {
-            case .success:
-                BackupReminder.markBackedUp()
-                DiagnosticLog.record(database: database, stage: "导出备份",
-                                     message: "备份已保存")
-                refreshCounts()
-                if !exportIntegrityText.isEmpty {
-                    showAlert(title: "备份完整性提示", message: exportIntegrityText)
-                    exportIntegrityText = ""
-                }
-            case .failure(let error):
-                if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
-                    return
-                }
-                showAlert(title: "操作失败", message: chineseErrorMessage(error))
-            }
-        }
-        .fileImporter(
-            isPresented: $showingImporter,
-            allowedContentTypes: [.json]
-        ) { result in
-            switch result {
-            case .success(let url):
-                pendingImportURL = url
-                let didAccess = url.startAccessingSecurityScopedResource()
-                defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    let integrity = BackupService.integritySummary(data)
-                    importIntegrityText = integrity.message
-                    DiagnosticLog.record(database: database, stage: "导入备份完整性校验",
-                                         message: integrity.message,
-                                         errorType: integrity.isValid ? "" : "integrityFailed")
-                } else {
-                    importIntegrityText = "备份文件读取失败，导入可能不成功。"
-                }
-                showingImportConfirmation = true
-            case .failure(let error):
-                showAlert(title: "操作失败", message: chineseErrorMessage(error))
-            }
-        }
-        .confirmationDialog(
-            importIntegrityText.isEmpty
-                ? "导入会覆盖当前全部数据，确定吗？"
-                : "导入会覆盖当前全部数据，确定吗？\n完整性校验：\(importIntegrityText)",
-            isPresented: $showingImportConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("导入", role: .destructive) {
-                performImport()
-            }
-            Button("取消", role: .cancel) {
-                pendingImportURL = nil
-            }
-        }
-        .alert(resultAlertTitle, isPresented: $showingResultAlert) {
-            Button("好", role: .cancel) {}
-        } message: {
-            Text(resultAlertMessage)
-        }
-        .alert("通知权限未开启", isPresented: $showingNotificationDenied) {
-            Button("去系统设置") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("复习提醒需要通知权限。请在系统设置里允许「Sage」发送通知，再回来打开提醒。")
-        }
+    private var budgetWarning: Bool {
+        monthlyBudgetCredits > 0 && monthCost.costCredits >= monthlyBudgetCredits * 4 / 5
+    }
+
+    private var budgetLabel: String {
+        if monthCost.costCredits >= monthlyBudgetCredits { return "预算已用完" }
+        if budgetWarning { return "预算快用完了" }
+        return "本月预算剩余"
     }
 
     private var reminderTimeBinding: Binding<Date> {
@@ -537,8 +596,8 @@ struct SettingsView: View {
             let data = try BackupService.exportData(database: database)
             let integrity = BackupService.integritySummary(data)
             DiagnosticLog.record(database: database, stage: "导出备份完整性校验",
-                                 message: integrity.message,
-                                 errorType: integrity.isValid ? "" : "integrityFailed")
+                                 errorType: integrity.isValid ? "" : "integrityFailed",
+                                 message: integrity.message)
             exportIntegrityText = (!integrity.isValid || integrity.missingImageCount > 0)
                 ? integrity.message + "缺失图片多为原图已被删，文字数据不受影响。"
                 : ""
