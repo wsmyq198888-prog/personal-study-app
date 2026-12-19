@@ -215,7 +215,7 @@ enum AIService {
         case .guide:
             lines.append("引导模式：先用一两句点出考点和思路方向，提一个引导问题让学生先想，给分步提示，不直接给出最终答案。学生追问或说没懂时再逐步展开。")
         case .direct:
-            lines.append("直接答案模式：直接给完整解答步骤和答案，关键步骤讲清为什么。")
+            lines.append("直接答案模式：直接给完整解答步骤和答案，关键步骤讲清为什么。难题默认给思路对比：先常规解法，再巧解或另一种角度，点明两种思路差在哪、哪种更适合他；最后自检复核答案（代回/估算/量纲），发现不一致先修正再输出。")
         }
         if let subject = subject {
             lines.append("当前科目：\(subject.rawValue)。")

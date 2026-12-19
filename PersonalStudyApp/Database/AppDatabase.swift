@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 10
+    static let schemaVersion = 11
 
     init() {
         do {
@@ -499,6 +499,55 @@ final class AppDatabase: ObservableObject {
                 t.column("createdAt", .datetime)
                 t.column("undoneAt", .datetime)
             }
+        }
+
+
+        migrator.registerMigration("v11") { db in
+            // Agent 题库 + 知识库（派生自错题/教辅/卷子，可重建，不进备份）
+            try db.create(table: "question_bank") { t in
+                t.column("id", .text).primaryKey()
+                t.column("subjectRaw", .text).notNull().defaults(to: "数学")
+                t.column("unit", .text).notNull().defaults(to: "")
+                t.column("chapter", .text).notNull().defaults(to: "")
+                t.column("knowledgePointsJSON", .text).notNull().defaults(to: "[]")
+                t.column("difficulty", .integer).notNull().defaults(to: 3)
+                t.column("questionText", .text).notNull().defaults(to: "")
+                t.column("correctAnswer", .text).notNull().defaults(to: "")
+                t.column("explanationText", .text).notNull().defaults(to: "")
+                t.column("methodsText", .text).notNull().defaults(to: "")
+                t.column("errorReasonRaw", .text).notNull().defaults(to: "")
+                t.column("sourceKind", .text).notNull().defaults(to: "")
+                t.column("sourceMaterialId", .text).notNull().defaults(to: "")
+                t.column("sourceMaterialTitle", .text).notNull().defaults(to: "")
+                t.column("sourcePageId", .text).notNull().defaults(to: "")
+                t.column("sourcePageIndex", .integer).notNull().defaults(to: 0)
+                t.column("sourceMistakeId", .text).notNull().defaults(to: "")
+                t.column("contentHash", .text).notNull().defaults(to: "")
+                t.column("masteryRaw", .text).notNull().defaults(to: "未掌握")
+                t.column("intervalDays", .integer).notNull().defaults(to: 1)
+                t.column("nextReviewDate", .datetime)
+                t.column("reviewCount", .integer).notNull().defaults(to: 0)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(index: "idx_question_bank_hash", on: "question_bank", columns: ["contentHash"])
+            try db.create(index: "idx_question_bank_subject", on: "question_bank", columns: ["subjectRaw", "nextReviewDate"])
+            try db.create(table: "knowledge_base") { t in
+                t.column("id", .text).primaryKey()
+                t.column("subjectRaw", .text).notNull().defaults(to: "数学")
+                t.column("unit", .text).notNull().defaults(to: "")
+                t.column("section", .text).notNull().defaults(to: "")
+                t.column("title", .text).notNull().defaults(to: "")
+                t.column("content", .text).notNull().defaults(to: "")
+                t.column("knowledgePointsJSON", .text).notNull().defaults(to: "[]")
+                t.column("sourceMaterialId", .text).notNull().defaults(to: "")
+                t.column("sourceMaterialTitle", .text).notNull().defaults(to: "")
+                t.column("sourcePageId", .text).notNull().defaults(to: "")
+                t.column("sourcePageIndex", .integer).notNull().defaults(to: 0)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+            try db.create(index: "idx_knowledge_base_subject", on: "knowledge_base", columns: ["subjectRaw", "unit", "section"])
         }
 
         try migrator.migrate(pool)

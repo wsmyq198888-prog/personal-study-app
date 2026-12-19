@@ -1073,3 +1073,64 @@ extension Mistake {
         }
     }
 }
+
+// MARK: - Agent 题库 + 知识库（v11）
+
+/// 题库题目：错题干净版 / 教辅例题 / 卷子题，详解+多解法，去重靠 contentHash
+struct BankQuestion: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "question_bank"
+    var id: String = UUID().uuidString
+    var subjectRaw: String = Subject.math.rawValue
+    var unit: String = ""
+    var chapter: String = ""
+    var knowledgePointsJSON: String = "[]"
+    var difficulty: Int = 3
+    var questionText: String = ""
+    var correctAnswer: String = ""
+    var explanationText: String = ""
+    var methodsText: String = ""
+    var errorReasonRaw: String = ""
+    var sourceKind: String = ""   // mistake / material_example / exam
+    var sourceMaterialId: String = ""
+    var sourceMaterialTitle: String = ""
+    var sourcePageId: String = ""
+    var sourcePageIndex: Int = 0
+    var sourceMistakeId: String = ""
+    var contentHash: String = ""
+    var masteryRaw: String = MasteryStatus.notMastered.rawValue
+    var intervalDays: Int = 1
+    var nextReviewDate: Date = Date()
+    var reviewCount: Int = 0
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+
+    var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
+    var knowledgePoints: [String] {
+        get { decodeKnowledgePoints(knowledgePointsJSON) }
+        set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
+
+/// 知识库条目：教辅重点按单元/小结结构整理，关联来源页
+struct KnowledgeBaseEntry: Codable, FetchableRecord, PersistableRecord, Identifiable, Equatable {
+    static let databaseTableName = "knowledge_base"
+    var id: String = UUID().uuidString
+    var subjectRaw: String = Subject.math.rawValue
+    var unit: String = ""
+    var section: String = ""
+    var title: String = ""
+    var content: String = ""
+    var knowledgePointsJSON: String = "[]"
+    var sourceMaterialId: String = ""
+    var sourceMaterialTitle: String = ""
+    var sourcePageId: String = ""
+    var sourcePageIndex: Int = 0
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+
+    var subject: Subject { Subject(rawValue: subjectRaw) ?? .math }
+    var knowledgePoints: [String] {
+        get { decodeKnowledgePoints(knowledgePointsJSON) }
+        set { knowledgePointsJSON = encodeKnowledgePoints(newValue) }
+    }
+}
