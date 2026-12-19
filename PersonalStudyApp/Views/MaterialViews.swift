@@ -81,7 +81,10 @@ struct MaterialImportView: View {
     @State private var importedFileName: String?
 
     @State private var isSaving = false
+    @State private var isImporting = false
     @State private var progressText = ""
+
+    private var isBusy: Bool { isSaving || isImporting }
 
     @State private var alert: MaterialImportAlert?
     @State private var showScanner = false
@@ -148,11 +151,11 @@ struct MaterialImportView: View {
                     contentSection
                 }
 
-                if isSaving {
+                if isBusy {
                     Section {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text(progressText.isEmpty ? "正在保存…" : progressText)
+                            Text(progressText.isEmpty ? (isImporting ? "正在导入…" : "正在保存…") : progressText)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -166,18 +169,18 @@ struct MaterialImportView: View {
                     Button("取消") {
                         dismiss()
                     }
-                    .disabled(isSaving)
+                    .disabled(isBusy)
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         Task { await save() }
                     }
-                    .disabled(!canSave || isSaving)
+                    .disabled(!canSave || isBusy)
                 }
             }
         }
-        .interactiveDismissDisabled(isSaving)
+        .interactiveDismissDisabled(isBusy)
         .task {
             if let presetFileURL, pages.isEmpty {
                 await importFiles([presetFileURL])
@@ -200,17 +203,16 @@ struct MaterialImportView: View {
             maxSelectionCount: 20,
             matching: .images
         )
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf, .image],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                Task { await importFiles(urls) }
-            case .failure(let error):
-                alert = .error(error.localizedDescription)
-            }
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerView(
+                onPick: { urls in
+                    showFileImporter = false
+                    Task { await importFiles(urls) }
+                },
+                onCancel: {
+                    showFileImporter = false
+                }
+            )
         }
         .onChange(of: photoItems) { _, newItems in
             Task { await loadPhotoItems(newItems) }
@@ -347,34 +349,51 @@ struct MaterialImportView: View {
 
     @MainActor
     private func importFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty, !isImporting else { return }
+        isImporting = true
+        progressText = "正在导入…"
+        defer { isImporting = false; progressText = "" }
         for url in urls {
             if pages.count >= 60 { pdfTruncated = true; break }
             if url.pathExtension.lowercased() == "pdf" {
-                loadPDF(url: url)
+                await loadPDF(url: url)
             } else {
+                progressText = "正在导入图片…"
                 let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                guard let image = UIImage(contentsOfFile: url.path) else { continue }
+                let image = await Task.detached(priority: .userInitiated) {
+                    UIImage(contentsOfFile: url.path)
+                }.value
+                if accessing { url.stopAccessingSecurityScopedResource() }
+                guard let image else { continue }
                 pages.append(PendingImportPage(image: image, embeddedText: ""))
             }
         }
     }
 
-    private func loadPDF(url: URL) {
+    @MainActor
+    private func loadPDF(url: URL) async {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         guard let document = PDFDocument(url: url) else {
             alert = .error("无法打开这个 PDF 文件")
             return
         }
-        for index in 0..<document.pageCount {
+        if importedFileName == nil {
+            importedFileName = url.deletingPathExtension().lastPathComponent
+        }
+        let total = document.pageCount
+        for index in 0..<total {
             if pages.count >= 60 { pdfTruncated = true; break }
             guard let page = document.page(at: index) else { continue }
+            progressText = "正在导入第 \(index + 1)/\(min(total, 60)) 页…"
             let bounds = page.bounds(for: .mediaBox)
             let size = CGSize(width: bounds.width * 2, height: bounds.height * 2)
-            let image = page.thumbnail(of: size, for: .mediaBox)
-            if importedFileName == nil { importedFileName = url.deletingPathExtension().lastPathComponent }
-            pages.append(PendingImportPage(image: image, embeddedText: page.string ?? ""))
+            let embeddedText = page.string ?? ""
+            // 逐页渲染放后台，避免大 PDF 长时间堵主线程导致界面无反应
+            let image = await Task.detached(priority: .userInitiated) {
+                page.thumbnail(of: size, for: .mediaBox)
+            }.value
+            pages.append(PendingImportPage(image: image, embeddedText: embeddedText))
         }
     }
 
@@ -448,6 +467,45 @@ private extension MaterialImportView {
         return json
     }
 }
+
+/// 系统文件选择器。asCopy: true 让系统负责拷贝文件（含 iCloud 未下载文件的下载），
+/// 避免 SwiftUI fileImporter 从 sheet 内呈现时不回调、以及安全作用域问题。
+private struct DocumentPickerView: UIViewControllerRepresentable {
+    var onPick: ([URL]) -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.pdf, .image], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping ([URL]) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
 struct MaterialDetailView: View {
     let materialId: String
     @EnvironmentObject private var db: AppDatabase
