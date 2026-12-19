@@ -43,6 +43,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private let audioEngine = AVAudioEngine()
     private let synthesizer = AVSpeechSynthesizer()
+    // Silero VAD：开口即打断 + 说完断句；加载失败自动降级为原有文本打断路径
+    private let vadEngine = SageVADEngine()
 
     private var streamTask: Task<Void, Never>?
     private var silenceTask: Task<Void, Never>?
@@ -79,6 +81,50 @@ final class VoiceTutorController: NSObject, ObservableObject {
         self.database = database
         super.init()
         synthesizer.delegate = self
+        vadEngine.onInterrupt = { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.isMuted,
+                      self.state == .speaking || self.state == .thinking else { return }
+                // VAD 判定用户开口：立刻停朗读/生成转聆听，
+                // 用户这句由常开识别接住（比等识别出字再打断快约半秒）
+                self.interrupt(manual: false)
+            }
+        }
+        vadEngine.onSpeechStart = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.state == .listening, !self.prewarmedThisUtterance else { return }
+                self.prewarmedThisUtterance = true
+                AIService.prewarm(config: self.voiceConfig(hasImage: false))
+            }
+        }
+        vadEngine.onEndOfSpeech = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.state == .listening,
+                      !self.partialText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                // VAD 判定说完（静音 0.8 秒，不短于原 0.7 秒停顿判定）且已有识别文字：收尾发送
+                self.finalizeUserUtterance()
+            }
+        }
+    }
+
+    private var isSpeakerOutput: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+    }
+
+    /// VAD 模式跟随通话状态：思考/朗读=听打断，聆听=听断句，静音/挂断=关。
+    private func syncVADMode() {
+        if isMuted {
+            vadEngine.setMode(.off)
+            return
+        }
+        switch state {
+        case .speaking, .thinking:
+            vadEngine.setMode(.speaking, speakerOutput: isSpeakerOutput)
+        case .listening:
+            vadEngine.setMode(.listening)
+        case .idle, .paused:
+            vadEngine.setMode(.off)
+        }
     }
 
     // MARK: 生命周期
@@ -93,6 +139,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         }
         // 进通话界面立刻预热连接（与权限弹窗并行），首轮请求免握手等待
         AIService.prewarm(config: voiceConfig(hasImage: imageData != nil))
+        // VAD 模型后台预加载（解码校验+CoreML 编译），首轮打断不等待
+        vadEngine.preload()
         // 题目图片提前在后台压缩，开场请求不卡在图片处理上
         if let imageData {
             Task.detached(priority: .userInitiated) { [weak self] in
@@ -113,6 +161,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
     }
 
     func endCall() {
+        vadEngine.setMode(.off)
+        vadEngine.reset()
         streamTask?.cancel()
         silenceTask?.cancel()
         firstTokenWatchdog?.cancel()
@@ -139,6 +189,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
             if state == .paused || state == .idle { state = .listening }
             startRecognition()
         }
+        syncVADMode()
     }
 
     /// 手动打断：任何状态都立刻生效，禁止无反应。
@@ -170,6 +221,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 startRecognition()
             }
         }
+        syncVADMode()
     }
 
     private func requestPermissions(completion: @escaping (Bool, String?) -> Void) {
@@ -312,6 +364,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 self.errorText = "AI 这次反应太慢，已停下。检查网络后点打断再说一次。"
                 self.state = self.isMuted ? .paused : .listening
                 if !self.isMuted { self.startRecognition() }
+                self.syncVADMode()
             }
             do {
                 let stream = AIService.streamChat(
@@ -352,10 +405,12 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 self.errorText = "AI 回复失败：\(error.localizedDescription)。检查网络后点麦克风再说一次。"
                 self.state = .listening
                 if !self.isMuted { self.startRecognition() }
+                self.syncVADMode()
             }
         }
-        // 生成期间保持识别开着，方便语音打断
+        // 生成期间保持识别开着，方便语音打断；VAD 同步切到听打断模式
         if !isMuted { startRecognition() }
+        syncVADMode()
     }
 
     // MARK: 语音识别（常开，支持打断）
@@ -381,6 +436,13 @@ final class VoiceTutorController: NSObject, ObservableObject {
             return
         }
         let inputNode = audioEngine.inputNode
+        // 系统回声消除（AEC）+ 降噪 + 自动增益：必须在引擎启动前开启，
+        // 开启后输入格式可能变化，所以先开再读格式装 tap。
+        // 失败不崩：降级回原路径（voiceChat 模式本身仍有系统回声抑制），
+        // 回声文本过滤与 VAD 高门槛继续兜底。
+        if !inputNode.isVoiceProcessingEnabled {
+            try? inputNode.setVoiceProcessingEnabled(true)
+        }
         let format = inputNode.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             errorText = "麦克风暂时不可用，请检查权限后重试。"
@@ -391,8 +453,14 @@ final class VoiceTutorController: NSObject, ObservableObject {
         // 不让识别回调挤占主线程导致朗读/界面卡顿
         var lastLevelUpdate = Date.distantPast
         let box = requestBox
+        let vad = vadEngine
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             box.request?.append(buffer)
+            // 同一份回声消除后的音频喂 VAD（内部重采样到 16kHz 切 36ms 帧）
+            if let channel = buffer.floatChannelData?[0] {
+                let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+                vad.feed(samples: samples, sampleRate: buffer.format.sampleRate)
+            }
             let now = Date()
             guard now.timeIntervalSince(lastLevelUpdate) > 0.12 else { return }
             lastLevelUpdate = now
@@ -597,6 +665,10 @@ final class VoiceTutorController: NSObject, ObservableObject {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.count >= 2 else { return }
         chunksEnqueuedThisTurn += 1
+        if chunksEnqueuedThisTurn == 1 {
+            // 本轮第一次出声：VAD 回声保护计时从此刻起算
+            vadEngine.markAssistantSpeechStarted()
+        }
         pendingOriginalTexts.append(cleaned)
         spokenNormalizedAll += normalized(cleaned)
         state = .speaking
@@ -638,6 +710,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
             state = isMuted ? .paused : .listening
             currentSpokenText = ""
             if !isMuted { startRecognition() }
+            syncVADMode()
         }
     }
 
