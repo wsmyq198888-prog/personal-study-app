@@ -1214,7 +1214,7 @@ struct ExamSplitView: View {
                     splitProgressText = "切题失败"
                     showAlert(
                         "切题失败",
-                        "AI 切题失败：\(error.localizedDescription)。你可以重试，或手动框选补题。"
+                        "AI 切题失败：\(chineseErrorMessage(error))。你可以重试，或手动框选补题。"
                     )
                 }
             }

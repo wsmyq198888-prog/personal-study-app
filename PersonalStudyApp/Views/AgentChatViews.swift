@@ -494,7 +494,7 @@ struct AgentChatView: View {
                 if let le = error as? LocalizedError, let d = le.errorDescription {
                     self.errorText = d
                 } else {
-                    self.errorText = "出错了：\(error.localizedDescription)"
+                    self.errorText = "出错了：\(chineseErrorMessage(error))"
                 }
                 if error is AgentActionService.PlanError {
                     self.showSettingsHint = true

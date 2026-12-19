@@ -528,7 +528,7 @@ extension AppDatabase {
         } catch {
             throw NSError(domain: "KnowledgeQueries",
                           code: (error as NSError).code,
-                          userInfo: [NSLocalizedDescriptionKey: "保存知识卡失败：\((error as NSError).localizedDescription)"])
+                          userInfo: [NSLocalizedDescriptionKey: "保存知识卡失败：\(chineseErrorMessage(error))"])
         }
     }
 
@@ -545,7 +545,7 @@ extension AppDatabase {
         } catch {
             throw NSError(domain: "KnowledgeQueries",
                           code: (error as NSError).code,
-                          userInfo: [NSLocalizedDescriptionKey: "更新知识卡失败：\((error as NSError).localizedDescription)"])
+                          userInfo: [NSLocalizedDescriptionKey: "更新知识卡失败：\(chineseErrorMessage(error))"])
         }
     }
 
@@ -562,7 +562,7 @@ extension AppDatabase {
         } catch {
             throw NSError(domain: "KnowledgeQueries",
                           code: (error as NSError).code,
-                          userInfo: [NSLocalizedDescriptionKey: "删除知识卡失败：\((error as NSError).localizedDescription)"])
+                          userInfo: [NSLocalizedDescriptionKey: "删除知识卡失败：\(chineseErrorMessage(error))"])
         }
     }
 

@@ -479,7 +479,7 @@ struct ExportCenterView: View {
             alertMessage = error.errorDescription ?? "没有可导出的内容"
             return
         } catch {
-            alertMessage = "生成失败：\(error.localizedDescription)"
+            alertMessage = "生成失败：\(chineseErrorMessage(error))"
             return
         }
 
@@ -514,7 +514,7 @@ struct ExportCenterView: View {
             } catch {
                 await MainActor.run {
                     self.isGenerating = false
-                    self.alertMessage = "导出失败：\(error.localizedDescription)"
+                    self.alertMessage = "导出失败：\(chineseErrorMessage(error))"
                 }
             }
         }

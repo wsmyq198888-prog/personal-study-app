@@ -698,7 +698,7 @@ struct GoalDetailView: View {
                 load(allowGenerate: false)
             }
         } catch {
-            activeAlert = .error("更新任务失败：\(error.localizedDescription)")
+            activeAlert = .error("更新任务失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -752,7 +752,7 @@ struct GoalDetailView: View {
                 load(allowGenerate: status == .active)
             }
         } catch {
-            activeAlert = .error("更新目标失败：\(error.localizedDescription)")
+            activeAlert = .error("更新目标失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -763,7 +763,7 @@ struct GoalDetailView: View {
             try database.deleteGoal(id: goal.id)
             dismiss()
         } catch {
-            activeAlert = .error("删除目标失败：\(error.localizedDescription)")
+            activeAlert = .error("删除目标失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -785,7 +785,7 @@ struct GoalDetailView: View {
                 load(allowGenerate: false)
             }
         } catch {
-            activeAlert = .error("重新生成今日清单失败：\(error.localizedDescription)")
+            activeAlert = .error("重新生成今日清单失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -891,7 +891,7 @@ struct GoalDetailView: View {
                 )
                 generatedDay = today
             } catch {
-                activeAlert = .error("生成今日任务失败：\(error.localizedDescription)")
+                activeAlert = .error("生成今日任务失败：\(chineseErrorMessage(error))")
             }
         }
 
@@ -1139,7 +1139,7 @@ struct GoalEditorView: View {
             onSaved()
             dismiss()
         } catch {
-            errorMessage = "保存失败：\(error.localizedDescription)"
+            errorMessage = "保存失败：\(chineseErrorMessage(error))"
             showError = true
         }
     }

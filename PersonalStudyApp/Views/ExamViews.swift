@@ -799,7 +799,7 @@ struct ExamDetailView: View {
             database.bumpDataVersion()
             return true
         } catch {
-            activeAlert = .message("保存失败：\(error.localizedDescription)")
+            activeAlert = .message("保存失败：\(chineseErrorMessage(error))")
             return false
         }
     }
@@ -819,7 +819,7 @@ struct ExamDetailView: View {
             database.bumpDataVersion()
             reload()
         } catch {
-            activeAlert = .message("更新清单失败：\(error.localizedDescription)")
+            activeAlert = .message("更新清单失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -829,7 +829,7 @@ struct ExamDetailView: View {
             database.bumpDataVersion()
             reload()
         } catch {
-            activeAlert = .message("生成清单失败：\(error.localizedDescription)")
+            activeAlert = .message("生成清单失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -839,7 +839,7 @@ struct ExamDetailView: View {
             database.bumpDataVersion()
             dismiss()
         } catch {
-            activeAlert = .message("删除失败：\(error.localizedDescription)")
+            activeAlert = .message("删除失败：\(chineseErrorMessage(error))")
         }
     }
 
@@ -1038,7 +1038,7 @@ struct ExamEditorView: View {
             onSaved()
             dismiss()
         } catch {
-            errorMessage = "保存失败：\(error.localizedDescription)"
+            errorMessage = "保存失败：\(chineseErrorMessage(error))"
         }
     }
 

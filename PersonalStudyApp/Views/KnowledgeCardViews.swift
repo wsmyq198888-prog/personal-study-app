@@ -643,7 +643,7 @@ struct KnowledgeCardDetailView: View {
                     + (hint.map { "。\($0)" } ?? "")
             }
         } catch {
-            errorMessage = "更新失败：\(error.localizedDescription)"
+            errorMessage = "更新失败：\(chineseErrorMessage(error))"
         }
     }
 
@@ -653,7 +653,7 @@ struct KnowledgeCardDetailView: View {
             database.bumpDataVersion()
             dismiss()
         } catch {
-            errorMessage = "删除失败：\(error.localizedDescription)"
+            errorMessage = "删除失败：\(chineseErrorMessage(error))"
         }
     }
 }
@@ -920,7 +920,7 @@ struct KnowledgeCardEditorView: View {
             dismiss()
             onSaved()
         } catch {
-            errorMessage = "保存失败：\(error.localizedDescription)"
+            errorMessage = "保存失败：\(chineseErrorMessage(error))"
         }
     }
 }

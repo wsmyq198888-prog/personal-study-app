@@ -456,7 +456,7 @@ struct MistakeEditorView: View {
                 newImagePath = try ImageStore.save(image: image)
             } catch {
                 isSaving = false
-                alertMessage = "图片保存失败：\(error.localizedDescription)"
+                alertMessage = "图片保存失败：\(chineseErrorMessage(error))"
                 showAlert = true
                 return
             }
@@ -516,7 +516,7 @@ struct MistakeEditorView: View {
             }
         } catch {
             isSaving = false
-            alertMessage = "保存失败：\(error.localizedDescription)"
+            alertMessage = "保存失败：\(chineseErrorMessage(error))"
             showAlert = true
         }
     }
@@ -1146,7 +1146,7 @@ struct MistakeDetailView: View {
             database.bumpDataVersion()
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = chineseErrorMessage(error)
         }
     }
 }
@@ -1455,7 +1455,7 @@ struct MistakeRedoView: View {
             database.bumpDataVersion()
             onAssessed?(result, updated)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = chineseErrorMessage(error)
             showError = true
         }
         submitting = false

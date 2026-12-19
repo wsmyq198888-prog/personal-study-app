@@ -733,7 +733,7 @@ struct CourseCenterView: View {
                 if let parseError = error as? RecommendationParseError {
                     message = parseError.errorDescription ?? "推荐内容解析失败。"
                 } else {
-                    message = "生成或保存推荐失败：\(error.localizedDescription)"
+                    message = "生成或保存推荐失败：\(chineseErrorMessage(error))"
                 }
 
                 alertItem = CourseAlert(
@@ -760,7 +760,7 @@ struct CourseCenterView: View {
         } catch {
             alertItem = CourseAlert(
                 title: "操作失败",
-                message: "更新推荐状态失败：\(error.localizedDescription)",
+                message: "更新推荐状态失败：\(chineseErrorMessage(error))",
                 showSettingsButton: false
             )
         }
@@ -774,7 +774,7 @@ struct CourseCenterView: View {
         } catch {
             alertItem = CourseAlert(
                 title: "操作失败",
-                message: "删除推荐失败：\(error.localizedDescription)",
+                message: "删除推荐失败：\(chineseErrorMessage(error))",
                 showSettingsButton: false
             )
         }
@@ -788,7 +788,7 @@ struct CourseCenterView: View {
         } catch {
             alertItem = CourseAlert(
                 title: "操作失败",
-                message: "更新看完状态失败：\(error.localizedDescription)",
+                message: "更新看完状态失败：\(chineseErrorMessage(error))",
                 showSettingsButton: false
             )
         }
@@ -802,7 +802,7 @@ struct CourseCenterView: View {
         } catch {
             alertItem = CourseAlert(
                 title: "操作失败",
-                message: "删除网课链接失败：\(error.localizedDescription)",
+                message: "删除网课链接失败：\(chineseErrorMessage(error))",
                 showSettingsButton: false
             )
         }
@@ -991,7 +991,7 @@ struct CourseLinkEditorView: View {
             onSaved()
             dismiss()
         } catch {
-            showErrorMessage("保存失败：\(error.localizedDescription)")
+            showErrorMessage("保存失败：\(chineseErrorMessage(error))")
         }
     }
 

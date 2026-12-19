@@ -1061,7 +1061,7 @@ struct AskAIView: View {
                         if msg.text.isEmpty { msg.text = "（已停止）" }
                     }
                 } else {
-                    var description = error.localizedDescription
+                    var description = chineseErrorMessage(error)
                     if let localized = error as? LocalizedError, let desc = localized.errorDescription {
                         description = desc
                     }
@@ -1288,7 +1288,7 @@ struct AskAIView: View {
                     alertItem = AlertItem(text: "无法读取所选照片")
                 }
             } catch {
-                alertItem = AlertItem(text: "读取照片失败：\(error.localizedDescription)")
+                alertItem = AlertItem(text: "读取照片失败：\(chineseErrorMessage(error))")
             }
             photoItem = nil
         }
@@ -1338,7 +1338,7 @@ struct AskAIView: View {
                 pendingImageData = data
             }
         } catch {
-            alertItem = AlertItem(text: "读取文件失败：\(error.localizedDescription)")
+            alertItem = AlertItem(text: "读取文件失败：\(chineseErrorMessage(error))")
         }
     }
 

@@ -232,7 +232,7 @@ struct AITranscribeSection: View {
             } catch is CancellationError {
                 // 界面离开等取消，静默
             } catch {
-                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let message = chineseErrorMessage(error)
                 errorMessage = "AI 识别没成功：\(message)。已保留本地识别结果，可以稍后再试。"
             }
         }

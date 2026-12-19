@@ -630,7 +630,7 @@ enum AIService {
                     } else {
                         recordOutcome(success: false)
                     }
-                    let errorMessage = (finalError as? LocalizedError)?.errorDescription ?? finalError.localizedDescription
+                    let errorMessage = chineseErrorMessage(finalError)
                     database.aiLogUsage(
                         model: config.model,
                         purpose: purpose,
@@ -882,7 +882,7 @@ enum AIService {
         case .cancelled:
             return "请求已取消"
         default:
-            return "网络请求失败：\(error.localizedDescription)"
+            return "网络请求失败：\(chineseErrorMessage(error))"
         }
     }
 

@@ -27,7 +27,7 @@ final class AppDatabase: ObservableObject {
         do {
             try setup()
         } catch {
-            setupError = "数据库打开失败：\(error.localizedDescription)"
+            setupError = "数据库打开失败：\(chineseErrorMessage(error))"
         }
     }
 

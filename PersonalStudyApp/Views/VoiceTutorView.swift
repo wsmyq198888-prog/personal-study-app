@@ -418,7 +418,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
                 if Task.isCancelled { return }
                 self.firstTokenWatchdog?.cancel()
                 self.generationFinished = true
-                self.errorText = "AI 回复失败：\(error.localizedDescription)。检查网络后点麦克风再说一次。"
+                self.errorText = "AI 回复失败：\(chineseErrorMessage(error))。检查网络后点麦克风再说一次。"
                 self.state = .listening
                 if !self.isMuted { self.startRecognition() }
                 self.syncVADMode()
@@ -498,7 +498,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         do {
             try audioEngine.start()
         } catch {
-            errorText = "麦克风启动失败：\(error.localizedDescription)"
+            errorText = "麦克风启动失败：\(chineseErrorMessage(error))"
             return
         }
         beginRecognitionTask(recognizer: recognizer, request: request)
@@ -831,7 +831,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
             database.bumpDataVersion()
             savedMessage = "已存为错题，明天进入复习。"
         } catch {
-            errorText = "保存失败：\(error.localizedDescription)"
+            errorText = "保存失败：\(chineseErrorMessage(error))"
         }
     }
 
@@ -849,7 +849,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
             database.bumpDataVersion()
             savedMessage = "已存为知识卡。"
         } catch {
-            errorText = "保存失败：\(error.localizedDescription)"
+            errorText = "保存失败：\(chineseErrorMessage(error))"
         }
     }
 }

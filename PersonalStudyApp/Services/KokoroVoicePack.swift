@@ -445,7 +445,7 @@ extension KokoroPackDownloader: URLSessionDownloadDelegate {
                 // actual < expected：保留 .part，由完成回调走续传重试
             }
         } catch {
-            moveError = "保存下载文件失败：\(error.localizedDescription)"
+            moveError = "保存下载文件失败：\(chineseErrorMessage(error))"
         }
         Task { @MainActor [weak self] in
             guard let self, !self.cancelRequested else { return }
@@ -485,7 +485,7 @@ extension KokoroPackDownloader: URLSessionDownloadDelegate {
                 self.resumeFileName = failedFileName
                 self.pausedBytesFloor = self.downloadedBytes
             }
-            self.phase = .failed("下载失败：\(error.localizedDescription)。已下部分保留着，换个网络或下载源再继续。")
+            self.phase = .failed("下载失败：\(chineseErrorMessage(error))。已下部分保留着，换个网络或下载源再继续。")
             self.refreshDownloadedBytes()
         }
     }

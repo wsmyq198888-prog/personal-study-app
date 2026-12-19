@@ -67,10 +67,60 @@ enum AgentError: LocalizedError {
 
 // MARK: - 通用工具
 
-private enum AgentJSON {
+/// 统一中文错误提示：绝不把英文系统错误原样展示给用户
+func chineseErrorMessage(_ error: Error) -> String {
+    if let e = error as? LocalizedError, let d = e.errorDescription,
+       d.unicodeScalars.contains(where: { $0.value >= 0x4E00 && $0.value <= 0x9FFF }) { return d }
+    if error is DecodingError { return "AI 返回的内容格式不对，我没读懂，点重试再试一次" }
+    if let u = error as? URLError {
+        switch u.code {
+        case .notConnectedToInternet, .networkConnectionLost: return "网络断了，检查一下网络再重试"
+        case .timedOut: return "请求超时了，稍后再试一次"
+        default: return "网络请求失败，稍后再试一次"
+        }
+    }
+    return "出了点问题，稍后再试一次"
+}
+
+enum AgentJSON {
+    /// 剥离 markdown 代码块，提取首个配平的 JSON 对象（容忍前后多余文字）
     static func extractObject(from text: String) -> String? {
-        guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end else { return nil }
-        return String(text[start...end])
+        var t = text.replacingOccurrences(of: "```json", with: "").replacingOccurrences(of: "```", with: "")
+        guard let start = t.firstIndex(of: "{") else { return nil }
+        t = String(t[start...])
+        var depth = 0; var inString = false; var escaped = false
+        for idx in t.indices {
+            let ch = t[idx]
+            if escaped { escaped = false; continue }
+            if ch == "\\" && inString { escaped = true; continue }
+            if ch == "\"" { inString.toggle(); continue }
+            if inString { continue }
+            if ch == "{" { depth += 1 }
+            if ch == "}" { depth -= 1; if depth == 0 { return String(t[...idx]) } }
+        }
+        return nil // 截断未配平
+    }
+    /// 健壮解码：提取对象 + 去尾逗号修复，失败返回 nil 不抛英文错误
+    static func decode<T: Decodable>(_ type: T.Type, from text: String) -> T? {
+        guard var json = extractObject(from: text) else { return nil }
+        json = json.replacingOccurrences(of: ",}", with: "}").replacingOccurrences(of: ",]", with: "]")
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+}
+
+/// 宽容字符串数组：兼容 ["a"] / "a" / [{"name":"a"}] / [1,2]
+struct FlexStringArray: Decodable {
+    let values: [String]
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let arr = try? c.decode([String].self) { values = arr; return }
+        if let s = try? c.decode(String.self) { values = s.isEmpty ? [] : [s]; return }
+        if let dicts = try? c.decode([[String: String]].self) {
+            values = dicts.compactMap { $0["name"] ?? $0["title"] ?? $0.values.first }; return
+        }
+        if let nums = try? c.decode([Double].self) { values = nums.map { String(Int($0)) }; return }
+        values = []
     }
 }
 
@@ -115,7 +165,7 @@ private struct PageDraft: Decodable {
         } else {
             pageIndex = nil
         }
-        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values ?? []
         summary = try? c.decode(String.self, forKey: .summary)
         if let s = try? c.decode(String.self, forKey: .examples) {
             examples = s
@@ -144,8 +194,8 @@ private struct MaterialOrganizeDraft: Decodable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         chapter = try? c.decode(String.self, forKey: .chapter)
         grade = try? c.decode(String.self, forKey: .grade)
-        tags = (try? c.decode([String].self, forKey: .tags)) ?? []
-        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        tags = (try? c.decode(FlexStringArray.self, forKey: .tags))?.values ?? []
+        knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values ?? []
         summary = try? c.decode(String.self, forKey: .summary)
         cards = (try? c.decode([CardDraft].self, forKey: .cards)) ?? []
         pages = (try? c.decode([PageDraft].self, forKey: .pages)) ?? []
@@ -206,7 +256,7 @@ private struct MistakeAnalysisDraft: Decodable {
         questionText = try? c.decode(String.self, forKey: .questionText)
         myProcess = try? c.decode(String.self, forKey: .myProcess)
         errorReason = try? c.decode(String.self, forKey: .errorReason)
-        knowledgePoints = (try? c.decode([String].self, forKey: .knowledgePoints)) ?? []
+        knowledgePoints = (try? c.decode(FlexStringArray.self, forKey: .knowledgePoints))?.values ?? []
         correctAnswer = try? c.decode(String.self, forKey: .correctAnswer)
         explanation = try? c.decode(String.self, forKey: .explanation)
         methods = (try? c.decode([MethodDraft].self, forKey: .methods)) ?? []
@@ -278,7 +328,7 @@ final class AgentCenter: ObservableObject {
                 self.upsertTask(database: database, kind: "material", targetId: materialId,
                                 status: "skipped", resultText: "已取消", userNote: "")
             } catch {
-                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let msg = chineseErrorMessage(error)
                 self.updateJob(jobId, statusText: msg, running: false, failed: true)
                 self.upsertTask(database: database, kind: "material", targetId: materialId,
                                 status: "failed", resultText: msg, userNote: "")
@@ -327,7 +377,7 @@ final class AgentCenter: ObservableObject {
                 self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
                                 status: "skipped", resultText: "已取消", userNote: userNote)
             } catch {
-                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let msg = chineseErrorMessage(error)
                 self.updateJob(jobId, statusText: msg, running: false, failed: true)
                 self.upsertTask(database: database, kind: "mistake", targetId: mistakeId,
                                 status: "failed", resultText: msg, userNote: userNote)
@@ -336,6 +386,15 @@ final class AgentCenter: ObservableObject {
             self.tasks[jobId] = nil
         }
         tasks[jobId] = task
+    }
+
+    func retryJob(database: AppDatabase, job: AgentJob) {
+        jobs.removeAll { $0.id == job.id }
+        if job.kind == "material" {
+            enqueueMaterial(database: database, materialId: job.targetId)
+        } else if job.kind == "mistake" {
+            enqueueMistakeAnalysis(database: database, mistakeId: job.targetId, userNote: "")
+        }
     }
 
     func cancelJob(_ id: String) {
@@ -415,7 +474,7 @@ final class AgentCenter: ObservableObject {
                                          contextId: materialId,
                                          useCache: true,
                                          database: database,
-                                         maxTokens: 2000)
+                                         maxTokens: 3000)
         for try await event in stream {
             if Task.isCancelled { throw CancellationError() }
             switch event {
@@ -429,11 +488,22 @@ final class AgentCenter: ObservableObject {
 
         updateJob(jobId, statusText: "写入章节、标签与页面索引…")
 
-        guard let jsonString = AgentJSON.extractObject(from: buffer),
-              let data = jsonString.data(using: .utf8) else {
-            throw AgentError.parseFailed
+        var draft = AgentJSON.decode(MaterialOrganizeDraft.self, from: buffer)
+        if draft == nil {
+            // 降级重试一次：明确要求只输出 JSON，不走缓存
+            updateJob(jobId, statusText: "AI 返回格式不对，正在重试…")
+            var retryBuffer = ""
+            let retryStream = AIService.streamChat(config: config,
+                messages: messages + [AIChatMessage(role: .user, text: "上次输出不是合法 JSON。请重新输出，只输出一个合法 JSON 对象，不要代码块，不要任何解释，字段缺失就留空。")],
+                purpose: "agent-tag-summary", contextId: materialId, useCache: false,
+                database: database, maxTokens: 3000)
+            for try await event in retryStream {
+                if Task.isCancelled { throw CancellationError() }
+                if case .delta(let d) = event { retryBuffer += d }
+            }
+            draft = AgentJSON.decode(MaterialOrganizeDraft.self, from: retryBuffer)
         }
-        let draft = try JSONDecoder().decode(MaterialOrganizeDraft.self, from: data)
+        guard let draft else { throw AgentError.parseFailed }
 
         // 1. 更新资料
         var updated = material
@@ -656,11 +726,21 @@ final class AgentCenter: ObservableObject {
         }
         if Task.isCancelled { throw CancellationError() }
 
-        guard let jsonString = AgentJSON.extractObject(from: buffer),
-              let data = jsonString.data(using: .utf8) else {
-            throw AgentError.parseFailed
+        var draft = AgentJSON.decode(MistakeAnalysisDraft.self, from: buffer)
+        if draft == nil {
+            updateJob(jobId, statusText: "AI 返回格式不对，正在重试…")
+            var retryBuffer = ""
+            let retryStream = AIService.streamChat(config: config,
+                messages: messages + [AIChatMessage(role: .user, text: "上次输出不是合法 JSON。请重新输出，只输出一个合法 JSON 对象，不要代码块，不要任何解释。")],
+                purpose: "agent-mistake-analysis", contextId: mistakeId, useCache: false,
+                database: database, maxTokens: 3000, forceStrongModel: true)
+            for try await event in retryStream {
+                if Task.isCancelled { throw CancellationError() }
+                if case .delta(let d) = event { retryBuffer += d }
+            }
+            draft = AgentJSON.decode(MistakeAnalysisDraft.self, from: retryBuffer)
         }
-        let draft = try JSONDecoder().decode(MistakeAnalysisDraft.self, from: data)
+        guard let draft else { throw AgentError.parseFailed }
 
         updateJob(jobId, statusText: "写回错题本…")
 

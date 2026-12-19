@@ -452,7 +452,7 @@ struct SemanticSearchView: View {
                     guard !Task.isCancelled else { return }
                     isSearching = false
                     hasSearched = true
-                    errorMessage = error.localizedDescription
+                    errorMessage = chineseErrorMessage(error)
                     showErrorAlert = true
                 }
             }

@@ -343,7 +343,7 @@ struct MaterialImportView: View {
                       let image = UIImage(data: data) else { continue }
                 pages.append(PendingImportPage(image: image, embeddedText: ""))
             } catch {
-                alert = .error(error.localizedDescription)
+                alert = .error(chineseErrorMessage(error))
             }
         }
         photoItems = []
@@ -450,7 +450,7 @@ struct MaterialImportView: View {
             onSaved()
             dismiss()
         } catch {
-            alert = .error(error.localizedDescription)
+            alert = .error(chineseErrorMessage(error))
         }
     }
 
@@ -747,7 +747,7 @@ struct MaterialDetailView: View {
             db.bumpDataVersion()
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = chineseErrorMessage(error)
         }
     }
 }
@@ -855,7 +855,7 @@ struct PageProofreadView: View {
             onSaved()
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = chineseErrorMessage(error)
         }
     }
 }
@@ -972,7 +972,7 @@ struct MaterialEditView: View {
             onSaved(updated)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = chineseErrorMessage(error)
         }
     }
 }

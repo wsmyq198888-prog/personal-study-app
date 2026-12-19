@@ -379,6 +379,16 @@ struct AgentStatusCard: View {
             }
             Spacer(minLength: 0)
 
+            if job.isFailed {
+                Button {
+                    center.retryJob(database: database, job: job)
+                } label: {
+                    Text("重试")
+                        .font(.caption)
+                        .foregroundStyle(.blue)
+                }
+                .buttonStyle(.plain)
+            }
             if job.isRunning && !job.isFailed {
                 Button {
                     center.cancelJob(job.id)

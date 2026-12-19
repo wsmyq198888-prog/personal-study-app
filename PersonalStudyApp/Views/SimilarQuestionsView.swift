@@ -560,7 +560,7 @@ struct SimilarQuestionsView: View {
                 finishCancelled()
                 return
             }
-            errorMessage = "生成失败：\(error.localizedDescription)，请重试"
+            errorMessage = "生成失败：\(chineseErrorMessage(error))，请重试"
             progressText = ""
             isGenerating = false
             return
@@ -763,7 +763,7 @@ struct SimilarQuestionsView: View {
             database.bumpDataVersion()
             questions[index].saved = true
         } catch {
-            errorMessage = "保存失败：\(error.localizedDescription)"
+            errorMessage = "保存失败：\(chineseErrorMessage(error))"
         }
     }
 

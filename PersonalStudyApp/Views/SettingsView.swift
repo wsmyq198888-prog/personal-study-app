@@ -488,7 +488,7 @@ struct SettingsView: View {
                 if let cocoaError = error as? CocoaError, cocoaError.code == .userCancelled {
                     return
                 }
-                showAlert(title: "操作失败", message: error.localizedDescription)
+                showAlert(title: "操作失败", message: chineseErrorMessage(error))
             }
         }
         .fileImporter(
@@ -500,7 +500,7 @@ struct SettingsView: View {
                 pendingImportURL = url
                 showingImportConfirmation = true
             case .failure(let error):
-                showAlert(title: "操作失败", message: error.localizedDescription)
+                showAlert(title: "操作失败", message: chineseErrorMessage(error))
             }
         }
         .confirmationDialog(
@@ -610,7 +610,7 @@ struct SettingsView: View {
                 testResultText = "连接成功，模型回复：\(reply)"
             } catch {
                 testSucceeded = false
-                testResultText = "连接失败：\(error.localizedDescription)"
+                testResultText = "连接失败：\(chineseErrorMessage(error))"
             }
             isTestingConnection = false
         }
@@ -662,7 +662,7 @@ struct SettingsView: View {
             exportDocument = BackupDocument(data: data)
             showingExporter = true
         } catch {
-            showAlert(title: "操作失败", message: error.localizedDescription)
+            showAlert(title: "操作失败", message: chineseErrorMessage(error))
         }
     }
 
@@ -684,7 +684,7 @@ struct SettingsView: View {
             refreshCounts()
             showAlert(title: "操作成功", message: "备份已导入。")
         } catch {
-            showAlert(title: "操作失败", message: error.localizedDescription)
+            showAlert(title: "操作失败", message: chineseErrorMessage(error))
         }
     }
 

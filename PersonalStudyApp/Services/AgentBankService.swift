@@ -139,7 +139,7 @@ final class AgentBankCenter: ObservableObject {
                         throw CancellationError()
                     } catch {
                         failedMaterials += 1
-                        lastMessage = "资料《\(material.title)》处理失败，已跳过：\(error.localizedDescription)"
+                        lastMessage = "资料《\(material.title)》处理失败，已跳过：\(chineseErrorMessage(error))"
                     }
                 }
             }
@@ -161,8 +161,8 @@ final class AgentBankCenter: ObservableObject {
             updateJob(id: jobId, statusText: "已取消", isRunning: false, isFailed: false)
             lastMessage = "已取消建题库+知识库。"
         } catch {
-            updateJob(id: jobId, statusText: "失败：\(error.localizedDescription)", isRunning: false, isFailed: true)
-            lastMessage = "建题库+知识库失败：\(error.localizedDescription)"
+            updateJob(id: jobId, statusText: "失败：\(chineseErrorMessage(error))", isRunning: false, isFailed: true)
+            lastMessage = "建题库+知识库失败：\(chineseErrorMessage(error))"
         }
     }
 
@@ -283,10 +283,15 @@ final class AgentBankCenter: ObservableObject {
         )
 
         let raw = try await collect(stream)
-        let json = extractJSONObject(raw)
-
-        guard let data = json.data(using: .utf8) else { return (0, 0) }
-        let payload = try JSONDecoder().decode(ExtractedBankPayload.self, from: data)
+        var payload = AgentJSON.decode(ExtractedBankPayload.self, from: raw)
+        if payload == nil {
+            let retryStream = AIService.streamChat(config: config,
+                messages: messages + [AIChatMessage(role: .user, text: "上次输出不是合法 JSON。只输出一个合法 JSON 对象，不要代码块，不要解释。")],
+                purpose: "agent-tag-bank-extract", contextId: material.id, useCache: false,
+                database: database, maxTokens: 4096, requestTimeout: 120, forceStrongModel: false)
+            payload = AgentJSON.decode(ExtractedBankPayload.self, from: try await collect(retryStream))
+        }
+        guard let payload else { throw AgentError.parseFailed }
 
         let validPageIndexes = Set(pages.map { $0.pageIndex })
         var pageByIndex: [Int: MaterialPage] = [:]
@@ -458,10 +463,7 @@ final class AgentBankCenter: ObservableObject {
                 )
 
                 let raw = try await collect(stream)
-                let json = extractJSONObject(raw)
-
-                guard let data = json.data(using: .utf8),
-                      let payload = try? JSONDecoder().decode(ExplainPayload.self, from: data) else {
+                guard let payload = AgentJSON.decode(ExplainPayload.self, from: raw) else {
                     continue
                 }
 
@@ -547,6 +549,12 @@ final class AgentBankCenter: ObservableObject {
 private struct ExtractedBankPayload: Decodable {
     let questions: [ExtractedQuestion]?
     let knowledge: [ExtractedKnowledge]?
+    private enum CodingKeys: String, CodingKey { case questions, knowledge }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        questions = try? c.decode([ExtractedQuestion].self, forKey: .questions)
+        knowledge = try? c.decode([ExtractedKnowledge].self, forKey: .knowledge)
+    }
 }
 
 private struct ExtractedQuestion: Decodable {

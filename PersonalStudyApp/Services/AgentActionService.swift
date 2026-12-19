@@ -364,7 +364,7 @@ enum AgentActionService {
         do {
             try database.saveKnowledgeCard(card)
         } catch {
-            return "创建卡片失败：\(error.localizedDescription)"
+            return "创建卡片失败：\(chineseErrorMessage(error))"
         }
         let undoJSON = encodeJSON(["cardId": card.id])
         logAction(database: database, kind: "create_card",
@@ -395,7 +395,7 @@ enum AgentActionService {
         do {
             try database.saveExamPlan(plan)
         } catch {
-            return "创建考试计划失败：\(error.localizedDescription)"
+            return "创建考试计划失败：\(chineseErrorMessage(error))"
         }
 
         let undoJSON = encodeJSON(["examPlanId": plan.id])

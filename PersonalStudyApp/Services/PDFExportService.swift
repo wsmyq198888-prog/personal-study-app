@@ -156,7 +156,7 @@ enum PDFExportService {
             }
             try data.write(to: url, options: .atomic)
         } catch {
-            throw PDFExportError.failed(error.localizedDescription)
+            throw PDFExportError.failed(chineseErrorMessage(error))
         }
 
         progress(1.0)
