@@ -1,0 +1,279 @@
+import Foundation
+import GRDB
+import Combine
+
+struct TodayStats {
+    var dueCount = 0
+    var mistakeTotal = 0
+    var notMasteredCount = 0
+    var materialTotal = 0
+    var reviewedTodayCount = 0
+}
+
+enum MistakeFilter: Equatable {
+    case all
+    case subject(Subject)
+    case notMastered
+    case due
+}
+
+final class AppDatabase: ObservableObject {
+    @Published private(set) var dataVersion = 0
+    @Published private(set) var setupError: String?
+    private(set) var dbWriter: DatabaseWriter?
+    static let schemaVersion = 1
+
+    init() {
+        do {
+            try setup()
+        } catch {
+            setupError = "数据库打开失败：\(error.localizedDescription)"
+        }
+    }
+
+    func bumpDataVersion() {
+        DispatchQueue.main.async {
+            self.dataVersion += 1
+        }
+    }
+
+    func write<T>(_ block: (Database) throws -> T) throws -> T {
+        guard let w = dbWriter else {
+            throw NSError(domain: "AppDatabase", code: 1, userInfo: [NSLocalizedDescriptionKey: setupError ?? "数据库不可用"])
+        }
+        return try w.write(block)
+    }
+
+    private func setup() throws {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw NSError(domain: "AppDatabase", code: 2, userInfo: [NSLocalizedDescriptionKey: "Application Support 不可用"])
+        }
+
+        let baseURL = appSupport.appendingPathComponent("PersonalStudyApp", isDirectory: true)
+        let backupsURL = baseURL.appendingPathComponent("backups", isDirectory: true)
+        try fm.createDirectory(at: baseURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupsURL, withIntermediateDirectories: true)
+
+        let dbURL = baseURL.appendingPathComponent("study.sqlite")
+        let markerURL = baseURL.appendingPathComponent("schema-version.txt")
+        let marker = (try? String(contentsOf: markerURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if fm.fileExists(atPath: dbURL.path) && marker != "\(Self.schemaVersion)" {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone.current
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let stamp = formatter.string(from: Date())
+            let backupURL = backupsURL.appendingPathComponent("study-\(stamp).sqlite")
+            if fm.fileExists(atPath: backupURL.path) {
+                try fm.removeItem(at: backupURL)
+            }
+            try fm.copyItem(at: dbURL, to: backupURL)
+            // WAL 模式下最近写入可能还在 -wal 文件里，一并备份
+            let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+            if fm.fileExists(atPath: walURL.path) {
+                try? fm.copyItem(at: walURL, to: URL(fileURLWithPath: backupURL.path + "-wal"))
+            }
+            try pruneBackups(in: backupsURL, fileManager: fm)
+        }
+
+        var config = Configuration()
+        config.foreignKeysEnabled = true
+        // DatabasePool 本身即 WAL 模式，无需再设 journal_mode pragma
+
+        let pool = try DatabasePool(path: dbURL.path, configuration: config)
+
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1") { db in
+            try db.create(table: "materials") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text)
+                t.column("subjectRaw", .text)
+                t.column("grade", .text)
+                t.column("chapter", .text)
+                t.column("sourceType", .text).notNull().defaults(to: "")
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+            }
+
+            try db.create(table: "material_pages") { t in
+                t.column("id", .text).primaryKey()
+                t.column("materialId", .text).notNull().references("materials", onDelete: .cascade)
+                t.column("pageIndex", .integer).notNull().defaults(to: 0)
+                t.column("imagePath", .text)
+                t.column("ocrText", .text)
+                t.column("correctedText", .text)
+                t.column("latexText", .text)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+
+            try db.create(table: "mistakes") { t in
+                t.column("id", .text).primaryKey()
+                t.column("subjectRaw", .text)
+                t.column("grade", .text)
+                t.column("chapter", .text)
+                t.column("questionText", .text)
+                t.column("questionLatex", .text)
+                t.column("myWrongAnswer", .text)
+                t.column("correctAnswer", .text)
+                t.column("errorReasonRaw", .text)
+                t.column("knowledgePointsJSON", .text)
+                t.column("masteryRaw", .text)
+                t.column("reflection", .text)
+                t.column("imagePath", .text)
+                t.column("cleanImagePath", .text)
+                t.column("sourceMaterialId", .text)
+                t.column("sourcePageId", .text)
+                t.column("consecutiveCorrect", .integer)
+                t.column("wrongCount", .integer)
+                t.column("reviewCount", .integer)
+                t.column("intervalDays", .integer)
+                t.column("totalTimeSeconds", .integer)
+                t.column("nextReviewDate", .datetime).notNull()
+                t.column("lastReviewDate", .datetime)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+
+            try db.create(table: "review_logs") { t in
+                t.column("id", .text).primaryKey()
+                t.column("mistakeId", .text).references("mistakes", onDelete: .cascade)
+                t.column("reviewedAt", .datetime)
+                t.column("resultRaw", .text)
+                t.column("timeSeconds", .integer)
+                t.column("note", .text)
+            }
+
+            try db.create(table: "knowledge_cards") { t in
+                t.column("id", .text).primaryKey()
+                t.column("subjectRaw", .text)
+                t.column("title", .text)
+                t.column("front", .text)
+                t.column("back", .text)
+                t.column("knowledgePointsJSON", .text)
+                t.column("masteryRaw", .text)
+                t.column("sourceMaterialId", .text)
+                t.column("sourcePageId", .text)
+                t.column("intervalDays", .integer)
+                t.column("consecutiveCorrect", .integer)
+                t.column("nextReviewDate", .datetime)
+                t.column("lastReviewDate", .datetime)
+                t.column("createdAt", .datetime)
+                t.column("updatedAt", .datetime)
+            }
+
+            try db.create(table: "ai_cache_entries") { t in
+                t.column("id", .text).primaryKey()
+                t.column("cacheKey", .text).notNull().unique()
+                t.column("taskType", .text)
+                t.column("inputHash", .text)
+                t.column("imageHash", .text)
+                t.column("modelName", .text)
+                t.column("promptVersion", .text)
+                t.column("contextId", .text)
+                t.column("responseText", .text)
+                t.column("createdAt", .datetime)
+                t.column("lastUsedAt", .datetime)
+            }
+
+            try db.create(table: "ai_usage_logs") { t in
+                t.column("id", .text).primaryKey()
+                t.column("usedAt", .datetime)
+                t.column("modelName", .text)
+                t.column("purpose", .text)
+                t.column("errorMessage", .text)
+                t.column("success", .boolean).notNull().defaults(to: false)
+                t.column("cacheHit", .boolean).notNull().defaults(to: false)
+                t.column("promptTokens", .integer)
+                t.column("completionTokens", .integer)
+            }
+
+            try db.create(table: "course_links") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text)
+                t.column("urlString", .text)
+                t.column("subjectRaw", .text)
+                t.column("knowledgePointsJSON", .text)
+                t.column("note", .text)
+                t.column("watched", .boolean)
+                t.column("createdAt", .datetime)
+            }
+
+            try db.create(table: "exam_plans") { t in
+                t.column("id", .text).primaryKey()
+                t.column("title", .text)
+                t.column("subjectRaw", .text)
+                t.column("note", .text)
+                t.column("examDate", .datetime)
+                t.column("createdAt", .datetime)
+            }
+
+            try db.create(table: "check_ins") { t in
+                t.column("id", .text).primaryKey()
+                t.column("date", .datetime)
+                t.column("minutes", .integer)
+                t.column("note", .text)
+            }
+
+            try db.create(index: "idx_mistakes_subjectRaw", on: "mistakes", columns: ["subjectRaw"])
+            try db.create(index: "idx_mistakes_nextReviewDate", on: "mistakes", columns: ["nextReviewDate"])
+            try db.create(index: "idx_material_pages_materialId", on: "material_pages", columns: ["materialId"])
+            try db.create(index: "idx_ai_usage_logs_usedAt", on: "ai_usage_logs", columns: ["usedAt"])
+
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE material_pages_fts USING fts5(pageId UNINDEXED, ocrText, correctedText, latexText, tokenize='trigram');
+                CREATE VIRTUAL TABLE mistakes_fts USING fts5(mistakeId UNINDEXED, questionText, knowledgeText, tokenize='trigram');
+
+                CREATE TRIGGER material_pages_ai AFTER INSERT ON material_pages BEGIN
+                    INSERT INTO material_pages_fts(pageId, ocrText, correctedText, latexText)
+                    VALUES (new.id, COALESCE(new.ocrText, ''), COALESCE(new.correctedText, ''), COALESCE(new.latexText, ''));
+                END;
+
+                CREATE TRIGGER material_pages_au AFTER UPDATE ON material_pages BEGIN
+                    DELETE FROM material_pages_fts WHERE pageId = old.id;
+                    INSERT INTO material_pages_fts(pageId, ocrText, correctedText, latexText)
+                    VALUES (new.id, COALESCE(new.ocrText, ''), COALESCE(new.correctedText, ''), COALESCE(new.latexText, ''));
+                END;
+
+                CREATE TRIGGER material_pages_ad AFTER DELETE ON material_pages BEGIN
+                    DELETE FROM material_pages_fts WHERE pageId = old.id;
+                END;
+
+                CREATE TRIGGER mistakes_ai AFTER INSERT ON mistakes BEGIN
+                    INSERT INTO mistakes_fts(mistakeId, questionText, knowledgeText)
+                    VALUES (new.id, COALESCE(new.questionText, ''), COALESCE(new.knowledgePointsJSON, ''));
+                END;
+
+                CREATE TRIGGER mistakes_au AFTER UPDATE ON mistakes BEGIN
+                    DELETE FROM mistakes_fts WHERE mistakeId = old.id;
+                    INSERT INTO mistakes_fts(mistakeId, questionText, knowledgeText)
+                    VALUES (new.id, COALESCE(new.questionText, ''), COALESCE(new.knowledgePointsJSON, ''));
+                END;
+
+                CREATE TRIGGER mistakes_ad AFTER DELETE ON mistakes BEGIN
+                    DELETE FROM mistakes_fts WHERE mistakeId = old.id;
+                END;
+                """)
+        }
+
+        try migrator.migrate(pool)
+        dbWriter = pool
+        try "\(Self.schemaVersion)".write(to: markerURL, atomically: true, encoding: .utf8)
+    }
+
+    private func pruneBackups(in directory: URL, fileManager: FileManager) throws {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+        let files = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
+        let backups = files.filter { $0.lastPathComponent.hasPrefix("study-") && $0.pathExtension == "sqlite" }
+        let sorted = backups.sorted {
+            let d1 = (try? $0.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+            let d2 = (try? $1.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+            return d1 > d2
+        }
+        for url in sorted.dropFirst(3) {
+            try fileManager.removeItem(at: url)
+        }
+    }
+}
