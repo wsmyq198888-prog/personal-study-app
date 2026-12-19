@@ -14,7 +14,14 @@ extension Color {
 // MARK: - App Theme
 
 enum AppTheme {
-    static let spring = Animation.spring(response: 0.35, dampingFraction: 0.85)
+    static let pressSpring = Animation.spring(response: 0.3, dampingFraction: 0.7)
+    static let microSpring = Animation.spring(response: 0.18, dampingFraction: 0.86)
+    static let standardSpring = Animation.spring(response: 0.28, dampingFraction: 0.82)
+    static let modalSpring = Animation.spring(response: 0.35, dampingFraction: 0.78)
+    static let entranceSpring = Animation.spring(response: 0.5, dampingFraction: 0.8)
+    static let flipSpring = Animation.spring(response: 0.55, dampingFraction: 0.82)
+    static let bouncySpring = Animation.spring(response: 0.35, dampingFraction: 0.65)
+    static let spring = standardSpring
 
     static func accent(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(hex: 0x7C9BFF) : Color(hex: 0x3F6BE0)
@@ -41,11 +48,11 @@ enum AppTheme {
     static func subjectIcon(_ subject: Subject) -> String {
         switch subject {
         case .chinese:
-            return "text.book.closed"
+            return "book.closed"
         case .math:
             return "function"
         case .english:
-            return "character.bubble"
+            return "textformat.abc"
         case .physics:
             return "atom"
         case .chemistry:
@@ -66,7 +73,7 @@ struct AuroraBackground: View {
             let w = geo.size.width
             let h = geo.size.height
             let blob = max(w, h) * 0.9
-            let boost: Double = colorScheme == .dark ? 1.15 : 1.0
+            let boost: Double = colorScheme == .dark ? 0.55 : 1.0 // v1.1 防泛白：深色柔光压暗
 
             ZStack {
                 Color(uiColor: .systemGroupedBackground)
@@ -102,148 +109,386 @@ struct AuroraBackground: View {
     }
 }
 
-// MARK: - Glass Card
+// MARK: - Glass Card（v1.1 材质分层）
+
+enum GlassLevel {
+    case thin, regular, hero
+}
 
 struct GlassCard<Content: View>: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    var radius: CGFloat = 16
-    var glow: Color? = nil
+    private let radius: CGFloat
+    private let padding: CGFloat
+    private let level: GlassLevel
+    private let glow: Color?
     private let content: Content
 
-    init(radius: CGFloat = 16, glow: Color? = nil, @ViewBuilder content: () -> Content) {
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(
+        radius: CGFloat = 16,
+        padding: CGFloat = 16,
+        level: GlassLevel = .regular,
+        glow: Color? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
         self.radius = radius
+        self.padding = padding
+        self.level = level
         self.glow = glow
         self.content = content()
     }
 
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+    }
+
+    private var accent: Color {
+        AppTheme.accent(colorScheme)
+    }
+
+    private var shadowOpacity: Double {
+        switch level {
+        case .thin: return 0.08
+        case .regular: return 0.12
+        case .hero: return 0.20
+        }
+    }
+
+    private var shadowRadius: CGFloat {
+        switch level {
+        case .thin: return 12
+        case .regular: return 18
+        case .hero: return 30
+        }
+    }
+
+    private var shadowY: CGFloat {
+        switch level {
+        case .thin: return 5
+        case .regular: return 8
+        case .hero: return 14
+        }
+    }
+
+    private var darkOverlayOpacity: Double {
+        switch level {
+        case .thin: return 0.15
+        case .regular: return 0.20
+        case .hero: return 0.25
+        }
+    }
+
     var body: some View {
         content
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(.regularMaterial)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(colorScheme == .dark ? 0.35 : 0.5),
-                                Color.white.opacity(0.05)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 1
-                    )
-            )
+            .padding(padding)
+            .background {
+                ZStack {
+                    Group {
+                        switch level {
+                        case .thin:
+                            shape.fill(.thinMaterial)
+                        case .regular:
+                            shape.fill(.regularMaterial)
+                        case .hero:
+                            shape.fill(.ultraThinMaterial)
+                        }
+                    }
+                    if level == .hero {
+                        shape.fill(
+                            LinearGradient(
+                                colors: [
+                                    (glow ?? accent).opacity(0.16),
+                                    Color(hex: 0xC3B2F2).opacity(0.10)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    }
+                    if let glow = glow {
+                        shape.fill(
+                            RadialGradient(
+                                colors: [
+                                    glow.opacity(colorScheme == .dark ? 0.24 : 0.16),
+                                    .clear
+                                ],
+                                center: .bottomTrailing,
+                                startRadius: 0,
+                                endRadius: 110
+                            )
+                        )
+                    }
+                    if colorScheme == .dark {
+                        shape.fill(Color.black.opacity(darkOverlayOpacity))
+                    }
+                }
+                .clipShape(shape)
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.35 : 0.7),
+                            Color.white.opacity(0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+            }
             .compositingGroup()
-            .shadow(color: (glow ?? Color.clear).opacity(0.10), radius: 18, x: 0, y: 8)
+            .shadow(
+                color: (glow ?? accent).opacity(shadowOpacity),
+                radius: shadowRadius,
+                x: 0,
+                y: shadowY
+            )
             .shadow(color: Color.black.opacity(0.05), radius: 2, x: 0, y: 1)
+            .background {
+                if level == .hero {
+                    Circle()
+                        .fill((glow ?? accent).opacity(colorScheme == .dark ? 0.30 : 0.22))
+                        .frame(width: 220, height: 220)
+                        .blur(radius: 45)
+                        .offset(y: 24)
+                        .allowsHitTesting(false)
+                }
+            }
     }
 }
 
-// MARK: - Subject Badge
+// MARK: - 组件
+
+struct SubjectIconContainer: View {
+    let subject: Subject
+    var size: CGFloat = 44
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            .fill(AppTheme.subjectColor(subject, scheme).opacity(0.14))
+            .frame(width: size, height: size)
+            .overlay {
+                Image(systemName: AppTheme.subjectIcon(subject))
+                    .font(.system(size: size * 0.42, weight: .semibold))
+                    .foregroundStyle(AppTheme.subjectColor(subject, scheme))
+            }
+    }
+}
 
 struct SubjectBadge: View {
-    @Environment(\.colorScheme) private var colorScheme
     let subject: Subject
-
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        let color = AppTheme.subjectColor(subject, colorScheme)
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Circle()
-                .fill(color)
+                .fill(AppTheme.subjectColor(subject, scheme))
                 .frame(width: 8, height: 8)
             Text(subject.rawValue)
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(color)
+                .foregroundStyle(AppTheme.subjectColor(subject, scheme))
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(
-            Capsule(style: .continuous)
-                .fill(color.opacity(0.12))
-        )
+        .background(Capsule().fill(AppTheme.subjectColor(subject, scheme).opacity(0.08)))
     }
 }
-
-// MARK: - Mastery Badge
 
 struct MasteryBadge: View {
     let status: MasteryStatus
+    var subject: Subject? = nil
+    @Environment(\.colorScheme) private var scheme
 
-    private var tone: Color {
+    private var icon: String {
         switch status {
-        case .notMastered:
-            return .orange
-        case .reviewing:
-            return .blue
-        case .mastered:
-            return .green
+        case .notMastered: "circle"
+        case .reviewing: "circle.lefthalf.filled"
+        case .mastered: "checkmark.circle.fill"
         }
     }
-
-    private var iconName: String {
+    private var label: String { status.rawValue }
+    private var tint: Color {
         switch status {
-        case .notMastered:
-            return "exclamationmark.circle"
-        case .reviewing:
-            return "arrow.triangle.2.circlepath"
-        case .mastered:
-            return "checkmark.circle.fill"
+        case .notMastered: .secondary
+        case .reviewing: AppTheme.accent(scheme)
+        case .mastered: subject.map { AppTheme.subjectColor($0, scheme) } ?? .green
         }
     }
-
+    private var fill: Color {
+        switch status {
+        case .notMastered: Color(uiColor: .tertiarySystemFill)
+        case .reviewing: AppTheme.accent(scheme).opacity(0.12)
+        case .mastered: tint.opacity(0.14)
+        }
+    }
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: iconName)
-                .font(.system(size: 10, weight: .semibold))
-            Text(status.rawValue)
-                .font(.caption2.weight(.medium))
+            Image(systemName: icon).font(.system(size: 10, weight: .semibold))
+            Text(label).font(.caption2.weight(.semibold))
         }
-        .foregroundStyle(tone)
+        .foregroundStyle(tint)
         .padding(.horizontal, 9)
         .frame(height: 24)
-        .background(
-            Capsule(style: .continuous)
-                .fill(tone.opacity(0.12))
-        )
+        .background(Capsule().fill(fill))
     }
 }
 
-// MARK: - Empty State
+struct FilterChip: View {
+    let title: String
+    var icon: String? = nil
+    let color: Color
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon).font(.system(size: 11, weight: .semibold))
+                }
+                Text(title).font(.footnote.weight(.semibold))
+            }
+            .foregroundStyle(isSelected ? color : Color.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background {
+                if isSelected {
+                    Capsule().fill(color.opacity(0.14))
+                } else {
+                    Capsule().fill(.thinMaterial)
+                }
+            }
+            .overlay {
+                Capsule().strokeBorder(
+                    isSelected ? color.opacity(0.35) : Color(uiColor: .separator).opacity(0.5),
+                    lineWidth: 0.5
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressableButtonStyle())
+        .animation(AppTheme.bouncySpring, value: isSelected)
+    }
+}
+
+struct ProgressRing: View {
+    let progress: Double
+    var size: CGFloat = 110
+    var lineWidth: CGFloat = 10
+    let color: Color
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var animatedProgress: Double = 0
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Color(uiColor: .quaternarySystemFill), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: min(max(animatedProgress, 0), 1))
+                .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: size, height: size)
+        .onAppear { animate(to: progress) }
+        .onChange(of: progress) { _, newValue in animate(to: newValue) }
+    }
+
+    private func animate(to value: Double) {
+        let target = min(max(value, 0), 1)
+        if reduceMotion {
+            withAnimation(.easeOut(duration: 0.15)) { animatedProgress = target }
+        } else {
+            withAnimation(AppTheme.modalSpring) { animatedProgress = target }
+        }
+    }
+}
 
 struct EmptyStateView: View {
     let icon: String
     let title: String
     let message: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 44))
-                .foregroundStyle(.tertiary)
+            Circle()
+                .fill(AppTheme.accent(scheme).opacity(0.10))
+                .frame(width: 96, height: 96)
+                .overlay { Circle().strokeBorder(AppTheme.accent(scheme).opacity(0.14), lineWidth: 1) }
+                .overlay {
+                    Image(systemName: icon)
+                        .font(.system(size: 34))
+                        .foregroundStyle(AppTheme.accent(scheme).opacity(0.75))
+                }
             Text(title)
                 .font(.headline)
+                .multilineTextAlignment(.center)
             Text(message)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
+                .lineSpacing(2)
+            if let actionTitle, let action {
+                Button(action: action) {
+                    Text(actionTitle)
+                        .font(.headline)
+                        .foregroundStyle(AppTheme.accent(scheme))
+                        .padding(.horizontal, 20)
+                        .frame(height: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(AppTheme.accent(scheme).opacity(0.12))
+                        )
+                }
+                .buttonStyle(PressableButtonStyle())
+                .padding(.top, 4)
+            }
         }
+        .padding(.horizontal, 40)
         .frame(maxWidth: .infinity)
-        .padding(32)
     }
 }
-
-// MARK: - Pressable Button Style
 
 struct PressableButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .opacity(configuration.isPressed ? 0.9 : 1.0)
-            .animation(AppTheme.spring, value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .brightness(configuration.isPressed ? -0.04 : 0)
+            .animation(AppTheme.pressSpring, value: configuration.isPressed)
+            .sensoryFeedback(.impact(weight: .light), trigger: configuration.isPressed) { _, isPressed in isPressed }
+    }
+}
+
+struct StaggeredEntrance: ViewModifier {
+    let index: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(appeared ? 1 : 0)
+            .offset(y: reduceMotion ? 0 : (appeared ? 0 : 12))
+            .scaleEffect(reduceMotion ? 1 : (appeared ? 1 : 0.98))
+            .onAppear {
+                guard !appeared else { return }
+                if reduceMotion {
+                    withAnimation(.easeOut(duration: 0.15)) { appeared = true }
+                } else {
+                    withAnimation(AppTheme.entranceSpring.delay(0.04 * Double(min(index, 8)))) {
+                        appeared = true
+                    }
+                }
+            }
+    }
+}
+
+extension View {
+    func staggeredEntrance(index: Int) -> some View {
+        modifier(StaggeredEntrance(index: index))
     }
 }
