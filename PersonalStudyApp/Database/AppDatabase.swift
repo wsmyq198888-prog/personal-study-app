@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 3
+    static let schemaVersion = 4
 
     init() {
         do {
@@ -271,6 +271,13 @@ final class AppDatabase: ObservableObject {
             try db.alter(table: "mistakes") { t in
                 t.add(column: "explanationText", .text).notNull().defaults(to: "")
                 t.add(column: "tagsJSON", .text).notNull().defaults(to: "[]")
+            }
+        }
+
+        migrator.registerMigration("v4") { db in
+            // AI 用量 token 是否估算（第4步问AI）
+            try db.alter(table: "ai_usage_logs") { t in
+                t.add(column: "tokenEstimated", .boolean).notNull().defaults(to: false)
             }
         }
 

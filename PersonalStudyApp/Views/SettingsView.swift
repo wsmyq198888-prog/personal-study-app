@@ -5,9 +5,10 @@ struct SettingsView: View {
     @EnvironmentObject private var database: AppDatabase
     @Environment(\.colorScheme) private var colorScheme
 
-    @AppStorage(AISettingsKeys.baseURL) private var baseURL = ""
-    @AppStorage(AISettingsKeys.modelName) private var modelName = ""
+    @AppStorage(AISettingsKeys.baseURL) private var baseURL = AIService.defaultBaseURL
+    @AppStorage(AISettingsKeys.modelName) private var modelName = "gemini-3.5-flash"
     @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
+    @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
 
     @State private var counts: (materials: Int, mistakes: Int, pages: Int, cards: Int) = (0, 0, 0, 0)
     @State private var aiUsage: (total: Int, failures: Int, cacheHits: Int, byModel: [(model: String, count: Int)]) = (0, 0, 0, [])
@@ -15,6 +16,10 @@ struct SettingsView: View {
     @State private var mainKey = ""
     @State private var lightKey = ""
     @State private var mainKeySaved = false
+    @State private var isTestingConnection = false
+    @State private var testResultText = ""
+    @State private var testSucceeded = false
+    @State private var tokenTotals: (prompt: Int, completion: Int, hasEstimated: Bool) = (0, 0, false)
     @State private var lightKeySaved = false
 
     @State private var showingExporter = false
@@ -53,6 +58,13 @@ struct SettingsView: View {
                                 .monospacedDigit()
                         } label: {
                             Text("缓存命中")
+                        }
+
+                        LabeledContent {
+                            Text("\(tokenTotals.prompt + tokenTotals.completion)\(tokenTotals.hasEstimated ? "（含估算）" : "")")
+                                .monospacedDigit()
+                        } label: {
+                            Text("本月 Token")
                         }
 
                         ForEach(Array(aiUsage.byModel.enumerated()), id: \.offset) { _, item in
@@ -115,7 +127,37 @@ struct SettingsView: View {
                         }
                     }
 
-                    Text("密钥只存手机钥匙串，不进备份。")
+                    Menu {
+                        ForEach(AIService.mainModelPresets, id: \.self) { preset in
+                            Button(preset) { modelName = preset }
+                        }
+                    } label: {
+                        Label("常用主模型", systemImage: "list.bullet")
+                    }
+
+                    Toggle("流式输出（逐字显示）", isOn: $streamingEnabled)
+
+                    Button {
+                        testConnection()
+                    } label: {
+                        if isTestingConnection {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("正在测试连接…")
+                            }
+                        } else {
+                            Label("测试连接", systemImage: "bolt.horizontal.circle")
+                        }
+                    }
+                    .disabled(isTestingConnection)
+
+                    if !testResultText.isEmpty {
+                        Text(testResultText)
+                            .font(.footnote)
+                            .foregroundStyle(testSucceeded ? Color.green : Color.red)
+                    }
+
+                    Text("密钥只存手机钥匙串，不进备份。接口地址默认 B.AI，主模型默认 gemini-3.5-flash（能看图），只需填密钥保存即可。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -144,6 +186,14 @@ struct SettingsView: View {
                         }
                     }
 
+                    Menu {
+                        ForEach(AIService.lightModelPresets, id: \.self) { preset in
+                            Button(preset) { lightModelName = preset }
+                        }
+                    } label: {
+                        Label("常用轻量模型", systemImage: "list.bullet")
+                    }
+
                     Text("与主模型共用接口地址；留空则全部用主模型。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -151,7 +201,7 @@ struct SettingsView: View {
 
                 Section("关于") {
                     LabeledContent("版本") {
-                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0")
                             .monospaced()
                             .foregroundStyle(.secondary)
                     }
@@ -226,6 +276,36 @@ struct SettingsView: View {
     private func refreshCounts() {
         counts = database.counts()
         aiUsage = database.aiUsageThisMonth()
+        tokenTotals = database.aiTokenTotalsThisMonth()
+    }
+
+    private func testConnection() {
+        // 先保存当前输入的密钥，测通即可直接去问 AI
+        if !mainKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = KeychainHelper.save(mainKey, for: AISettingsKeys.apiKey)
+            mainKeySaved = true
+        }
+        let config = AIConfig(
+            baseURL: baseURL,
+            apiKey: mainKey,
+            model: modelName,
+            lightModel: lightModelName,
+            lightAPIKey: lightKey,
+            streaming: streamingEnabled
+        )
+        isTestingConnection = true
+        testResultText = ""
+        Task { @MainActor in
+            do {
+                let reply = try await AIService.testConnection(config: config)
+                testSucceeded = true
+                testResultText = "连接成功，模型回复：\(reply)"
+            } catch {
+                testSucceeded = false
+                testResultText = "连接失败：\(error.localizedDescription)"
+            }
+            isTestingConnection = false
+        }
     }
 
     private func loadKeys() {

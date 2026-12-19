@@ -1,0 +1,577 @@
+import Foundation
+import CryptoKit
+import GRDB
+
+enum AIMode: String, CaseIterable {
+    case guide = "引导模式"
+    case direct = "直接答案"
+}
+
+struct AIConfig {
+    var baseURL: String
+    var apiKey: String
+    var model: String
+    var lightModel: String
+    var lightAPIKey: String
+    var streaming: Bool
+
+    static func load() -> AIConfig {
+        let defaults = UserDefaults.standard
+        var baseURL = (defaults.string(forKey: AISettingsKeys.baseURL) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if baseURL.isEmpty { baseURL = AIService.defaultBaseURL }
+        var model = (defaults.string(forKey: AISettingsKeys.modelName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if model.isEmpty { model = "gemini-3.5-flash" }
+        let lightModel = (defaults.string(forKey: AISettingsKeys.lightModelName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = (KeychainHelper.read(for: AISettingsKeys.apiKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lightAPIKey = (KeychainHelper.read(for: AISettingsKeys.lightAPIKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let streaming = defaults.object(forKey: AISettingsKeys.streaming) as? Bool ?? true
+        return AIConfig(
+            baseURL: baseURL,
+            apiKey: apiKey,
+            model: model,
+            lightModel: lightModel,
+            lightAPIKey: lightAPIKey,
+            streaming: streaming
+        )
+    }
+
+    var isConfigured: Bool {
+        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+enum AIChatRole: String {
+    case system, user, assistant
+}
+
+struct AIChatMessage {
+    var role: AIChatRole
+    var text: String
+    var imageData: Data? = nil
+}
+
+struct AIUsageInfo: Equatable {
+    var promptTokens: Int
+    var completionTokens: Int
+    var estimated: Bool
+}
+
+enum AIStreamEvent {
+    case delta(String)
+    case finished(usage: AIUsageInfo?, cached: Bool)
+}
+
+enum AIError: LocalizedError {
+    case notConfigured
+    case invalidBaseURL
+    case http(status: Int, message: String)
+    case network(String)
+    case emptyResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured:
+            return "AI 服务未配置，请先在设置中填写 Base URL、模型和 API Key"
+        case .invalidBaseURL:
+            return "Base URL 无效，请检查地址格式"
+        case .http(let status, let message):
+            return "HTTP \(status)：\(message)"
+        case .network(let message):
+            return message
+        case .emptyResponse:
+            return "AI 返回内容为空"
+        }
+    }
+}
+
+private final class AISendableBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) {
+        self.value = value
+    }
+}
+
+enum AIService {
+    static let promptVersion = "v1"
+    static let defaultBaseURL = "https://api.b.ai/v1"
+    static let mainModelPresets = ["gemini-3.5-flash", "claude-sonnet-4.6", "claude-haiku-4.5", "deepseek-v4-pro"]
+    static let lightModelPresets = ["claude-haiku-4.5", "deepseek-v4-pro"]
+
+    static func systemPrompt(mode: AIMode, subject: Subject?, materialTitle: String?, materialContext: String?) -> String {
+        var lines: [String] = []
+        lines.append("你是高中学习助手，只讲高中课程范围（语文、数学、英语、物理、化学、生物），不用大学方法替代。")
+        lines.append("公式用 LaTeX $...$ 或 $$...$$。")
+        lines.append("图片看不清或信息不足时，明确说“图片看不清，请重新拍一张清晰的”，并指出缺什么，绝不瞎编题目条件。")
+        lines.append("计算题最后给出验算。")
+        lines.append("不编造资料出处。")
+        if let subject = subject {
+            lines.append("当前科目：\(subject.rawValue)。")
+        }
+        switch mode {
+        case .guide:
+            lines.append("引导模式：先用一两句点出考点和思路方向，提一个引导问题让学生先想，给分步提示，不直接给出最终答案。学生追问或说没懂时再逐步展开。")
+        case .direct:
+            lines.append("直接答案模式：直接给完整解答步骤和答案，关键步骤讲清为什么。")
+        }
+        if let context = materialContext, !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let truncated = String(context.prefix(6000))
+            var s = "参考资料"
+            if let title = materialTitle, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                s += "《\(title)》"
+            }
+            s += "：\n\(truncated)\n请优先依据资料回答；资料没有的内容明确标注“AI 补充”，不编造页码出处。"
+            lines.append(s)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func testConnection(config: AIConfig) async throws -> String {
+        guard config.isConfigured else { throw AIError.notConfigured }
+        let url = try endpointURL(from: config.baseURL)
+        let messages = [AIChatMessage(role: .user, text: "只回复两个字：正常")]
+        let body = try makeRequestBody(model: config.model, messages: messages, streaming: false, maxTokens: 50)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 120
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try validateHTTP(response: response, data: data)
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = json["choices"] as? [[String: Any]],
+                  let first = choices.first,
+                  let message = first["message"] as? [String: Any],
+                  let content = message["content"] as? String else {
+                throw AIError.emptyResponse
+            }
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return String(trimmed.prefix(50))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            throw AIError.network(networkMessage(for: urlError))
+        } catch {
+            throw error
+        }
+    }
+
+    static func streamChat(
+        config: AIConfig,
+        messages: [AIChatMessage],
+        purpose: String,
+        contextId: String,
+        useCache: Bool,
+        database: AppDatabase
+    ) -> AsyncThrowingStream<AIStreamEvent, Error> {
+        let dbBox = AISendableBox(database)
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                let database = dbBox.value
+                do {
+                    guard config.isConfigured else { throw AIError.notConfigured }
+
+                    let cacheKey = computeCacheKey(config: config, messages: messages, purpose: purpose, contextId: contextId)
+
+                    if useCache, let hit = database.aiCacheLookup(cacheKey: cacheKey) {
+                        if let dbWriter = database.dbWriter {
+                            try? dbWriter.write { db in
+                                try AICacheEntry.filter(Column("cacheKey") == cacheKey)
+                                    .updateAll(db, [Column("lastUsedAt").set(to: Date())])
+                            }
+                        }
+                        database.aiLogUsage(
+                            model: config.model,
+                            purpose: purpose,
+                            success: true,
+                            cacheHit: true,
+                            usage: nil,
+                            errorMessage: nil
+                        )
+                        continuation.yield(.delta(hit.responseText))
+                        continuation.yield(.finished(usage: nil, cached: true))
+                        continuation.finish()
+                        return
+                    }
+
+                    let url = try endpointURL(from: config.baseURL)
+                    let requestBody = try makeRequestBody(
+                        model: config.model,
+                        messages: messages,
+                        streaming: config.streaming,
+                        maxTokens: 4000
+                    )
+                    var request = URLRequest(url: url)
+                    request.httpMethod = "POST"
+                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+                    request.timeoutInterval = 120
+                    request.httpBody = try JSONSerialization.data(withJSONObject: requestBody, options: [])
+
+                    var fullText = ""
+                    var usage: AIUsageInfo?
+
+                    if config.streaming {
+                        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                        guard let http = response as? HTTPURLResponse else {
+                            throw AIError.network("无效的服务器响应")
+                        }
+                        if http.statusCode != 200 {
+                            var errorData = Data()
+                            for try await byte in bytes {
+                                errorData.append(byte)
+                                if errorData.count > 4096 { break }
+                            }
+                            let message = parseErrorMessage(data: errorData, status: http.statusCode)
+                            throw AIError.http(status: http.statusCode, message: message)
+                        }
+
+                        for try await line in bytes.lines {
+                            try Task.checkCancellation()
+                            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard trimmed.hasPrefix("data:") else { continue }
+                            let dataStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                            if dataStr == "[DONE]" { break }
+                            guard let data = dataStr.data(using: .utf8),
+                                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                                continue
+                            }
+
+                            if let u = obj["usage"] as? [String: Any] {
+                                usage = parseUsage(u)
+                            }
+
+                            if let choices = obj["choices"] as? [[String: Any]],
+                               let first = choices.first,
+                               let delta = first["delta"] as? [String: Any],
+                               let content = delta["content"] as? String,
+                               !content.isEmpty {
+                                fullText += content
+                                continuation.yield(.delta(content))
+                            }
+                        }
+                    } else {
+                        let (data, response) = try await URLSession.shared.data(for: request)
+                        try validateHTTP(response: response, data: data)
+                        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let choices = json["choices"] as? [[String: Any]],
+                              let first = choices.first,
+                              let message = first["message"] as? [String: Any],
+                              let content = message["content"] as? String else {
+                            throw AIError.emptyResponse
+                        }
+                        fullText = content
+                        if let u = json["usage"] as? [String: Any] {
+                            usage = parseUsage(u)
+                        }
+                        if !fullText.isEmpty {
+                            continuation.yield(.delta(fullText))
+                        }
+                    }
+
+                    if fullText.isEmpty { throw AIError.emptyResponse }
+
+                    if useCache {
+                        let now = Date()
+                        let inputHash = textHash(messages: messages)
+                        let imageHash = imageHash(messages: messages)
+                        let entry = AICacheEntry(
+                            cacheKey: cacheKey,
+                            taskType: purpose,
+                            inputHash: inputHash,
+                            imageHash: imageHash,
+                            modelName: config.model,
+                            promptVersion: promptVersion,
+                            contextId: contextId,
+                            responseText: fullText,
+                            createdAt: now,
+                            lastUsedAt: now
+                        )
+                        database.aiCacheStore(entry)
+                    }
+
+                    let finalUsage = usage ?? estimateUsage(messages: messages, output: fullText)
+                    database.aiLogUsage(
+                        model: config.model,
+                        purpose: purpose,
+                        success: true,
+                        cacheHit: false,
+                        usage: finalUsage,
+                        errorMessage: nil
+                    )
+                    continuation.yield(.finished(usage: finalUsage, cached: false))
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish(throwing: CancellationError())
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    continuation.finish(throwing: CancellationError())
+                } catch {
+                    let finalError: Error
+                    if let urlError = error as? URLError {
+                        finalError = AIError.network(networkMessage(for: urlError))
+                    } else {
+                        finalError = error
+                    }
+                    let errorMessage = (finalError as? LocalizedError)?.errorDescription ?? finalError.localizedDescription
+                    database.aiLogUsage(
+                        model: config.model,
+                        purpose: purpose,
+                        success: false,
+                        cacheHit: false,
+                        usage: nil,
+                        errorMessage: errorMessage
+                    )
+                    continuation.finish(throwing: finalError)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    // MARK: - Private helpers
+
+    private static func endpointURL(from baseURL: String) throws -> URL {
+        var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        guard !s.isEmpty else { throw AIError.invalidBaseURL }
+        guard var comps = URLComponents(string: s) else { throw AIError.invalidBaseURL }
+        guard let scheme = comps.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw AIError.invalidBaseURL
+        }
+        guard comps.host != nil else { throw AIError.invalidBaseURL }
+
+        var path = comps.path
+        if path.hasSuffix("/chat/completions") {
+            guard let url = comps.url else { throw AIError.invalidBaseURL }
+            return url
+        }
+        if path.isEmpty || path == "/" {
+            path = "/v1/chat/completions"
+        } else {
+            if path.hasSuffix("/") { path.removeLast() }
+            path += "/chat/completions"
+        }
+        comps.path = path
+        guard let url = comps.url else { throw AIError.invalidBaseURL }
+        return url
+    }
+
+    private static func makeRequestBody(
+        model: String,
+        messages: [AIChatMessage],
+        streaming: Bool,
+        maxTokens: Int
+    ) throws -> [String: Any] {
+        var messageDicts: [[String: Any]] = []
+        for msg in messages {
+            if let imageData = msg.imageData {
+                let dataURL = "data:image/jpeg;base64," + imageData.base64EncodedString()
+                let content: [[String: Any]] = [
+                    ["type": "text", "text": msg.text],
+                    ["type": "image_url", "image_url": ["url": dataURL]]
+                ]
+                messageDicts.append(["role": msg.role.rawValue, "content": content])
+            } else {
+                messageDicts.append(["role": msg.role.rawValue, "content": msg.text])
+            }
+        }
+        var body: [String: Any] = [
+            "model": model,
+            "messages": messageDicts,
+            "temperature": 0.3,
+            "max_tokens": maxTokens
+        ]
+        if streaming {
+            body["stream"] = true
+            body["stream_options"] = ["include_usage": true]
+        }
+        return body
+    }
+
+    private static func validateHTTP(response: URLResponse, data: Data?) throws {
+        guard let http = response as? HTTPURLResponse else {
+            throw AIError.network("无效的服务器响应")
+        }
+        if http.statusCode != 200 {
+            let message = parseErrorMessage(data: data, status: http.statusCode)
+            throw AIError.http(status: http.statusCode, message: message)
+        }
+    }
+
+    private static func parseErrorMessage(data: Data?, status: Int) -> String {
+        var msg: String?
+        if let data = data,
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let error = obj["error"] as? [String: Any], let m = error["message"] as? String {
+                msg = m
+            } else if let m = obj["message"] as? String {
+                msg = m
+            }
+        }
+        if msg == nil, let data = data, let str = String(data: data, encoding: .utf8) {
+            msg = String(str.prefix(200))
+        }
+        let base = msg ?? "HTTP 错误 \(status)"
+        if status == 401 || status == 403 {
+            return "密钥无效或无权限：" + base
+        } else if status == 402 || status == 429 {
+            return "额度不足或请求太频繁：" + base
+        }
+        return base
+    }
+
+    private static func parseUsage(_ dict: [String: Any]) -> AIUsageInfo? {
+        guard let prompt = intValue(dict["prompt_tokens"]),
+              let completion = intValue(dict["completion_tokens"]) else {
+            return nil
+        }
+        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: false)
+    }
+
+    private static func intValue(_ any: Any?) -> Int? {
+        if let n = any as? NSNumber { return n.intValue }
+        if let i = any as? Int { return i }
+        if let s = any as? String, let i = Int(s) { return i }
+        return nil
+    }
+
+    private static func estimateUsage(messages: [AIChatMessage], output: String) -> AIUsageInfo {
+        let inputText = messages.map { $0.text }.joined()
+        let prompt = max(1, inputText.count / 2)
+        let completion = max(1, output.count / 2)
+        return AIUsageInfo(promptTokens: prompt, completionTokens: completion, estimated: true)
+    }
+
+    private static func networkMessage(for error: URLError) -> String {
+        switch error.code {
+        case .notConnectedToInternet:
+            return "网络未连接，请检查网络设置"
+        case .timedOut:
+            return "请求超时，请稍后重试"
+        case .cannotFindHost, .cannotConnectToHost:
+            return "无法连接服务器，请检查网络或服务地址"
+        case .networkConnectionLost:
+            return "网络连接中断"
+        case .cancelled:
+            return "请求已取消"
+        default:
+            return "网络请求失败：\(error.localizedDescription)"
+        }
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func sha256Hex(_ string: String) -> String {
+        sha256Hex(Data(string.utf8))
+    }
+
+    private static func computeCacheKey(
+        config: AIConfig,
+        messages: [AIChatMessage],
+        purpose: String,
+        contextId: String
+    ) -> String {
+        var parts: [String] = []
+        parts.append(config.model)
+        parts.append(purpose)
+        parts.append(contextId)
+        parts.append(promptVersion)
+        for msg in messages {
+            var s = msg.role.rawValue + msg.text
+            if let img = msg.imageData {
+                s += sha256Hex(img)
+            }
+            parts.append(s)
+        }
+        return sha256Hex(parts.joined(separator: "|"))
+    }
+
+    private static func textHash(messages: [AIChatMessage]) -> String {
+        let text = messages.map { $0.role.rawValue + $0.text }.joined(separator: "\n")
+        return sha256Hex(text)
+    }
+
+    private static func imageHash(messages: [AIChatMessage]) -> String {
+        let hashes = messages.compactMap { $0.imageData.map { sha256Hex($0) } }
+        if hashes.isEmpty { return "" }
+        return sha256Hex(hashes.joined(separator: "|"))
+    }
+}
+
+extension AppDatabase {
+    func aiCacheLookup(cacheKey: String) -> AICacheEntry? {
+        guard let dbWriter = dbWriter else { return nil }
+        return try? dbWriter.read { db in
+            try AICacheEntry.filter(Column("cacheKey") == cacheKey).fetchOne(db)
+        }
+    }
+
+    func aiCacheStore(_ entry: AICacheEntry) {
+        guard let dbWriter = dbWriter else { return }
+        try? dbWriter.write { db in
+            try AICacheEntry.filter(Column("cacheKey") == entry.cacheKey).deleteAll(db)
+            try entry.insert(db)
+        }
+        bumpDataVersion()
+    }
+
+    func aiLogUsage(
+        model: String,
+        purpose: String,
+        success: Bool,
+        cacheHit: Bool,
+        usage: AIUsageInfo?,
+        errorMessage: String?
+    ) {
+        let log = AIUsageLog(
+            modelName: model,
+            purpose: purpose,
+            success: success,
+            cacheHit: cacheHit,
+            promptTokens: usage?.promptTokens,
+            completionTokens: usage?.completionTokens,
+            errorMessage: errorMessage,
+            tokenEstimated: usage?.estimated ?? false
+        )
+        try? write { db in try log.insert(db) }
+        bumpDataVersion()
+    }
+
+    func aiTokenTotalsThisMonth() -> (prompt: Int, completion: Int, hasEstimated: Bool) {
+        guard let dbWriter = dbWriter else { return (0, 0, false) }
+        let calendar = Calendar.current
+        let startOfMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: Date())) ?? Date()
+        let result: (Int, Int, Bool)? = try? dbWriter.read { db -> (Int, Int, Bool) in
+            let row = try Row.fetchOne(
+                db,
+                sql: """
+                SELECT
+                    COALESCE(SUM(promptTokens), 0) AS prompt,
+                    COALESCE(SUM(completionTokens), 0) AS completion,
+                    MAX(CASE WHEN tokenEstimated THEN 1 ELSE 0 END) AS estimated
+                FROM \(AIUsageLog.databaseTableName)
+                WHERE usedAt >= ?
+                """,
+                arguments: [startOfMonth]
+            )
+            let prompt64 = row?["prompt"] as? Int64 ?? 0
+            let completion64 = row?["completion"] as? Int64 ?? 0
+            let estimated64 = row?["estimated"] as? Int64 ?? 0
+            return (Int(prompt64), Int(completion64), estimated64 == 1)
+        }
+        return result ?? (0, 0, false)
+    }
+}

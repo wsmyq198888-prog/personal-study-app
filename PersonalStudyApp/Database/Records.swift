@@ -455,6 +455,7 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
     var promptTokens: Int?
     var completionTokens: Int?
     var errorMessage: String?
+    var tokenEstimated: Bool = false
 
     init(
         id: String = UUID().uuidString,
@@ -465,7 +466,8 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         cacheHit: Bool = false,
         promptTokens: Int? = nil,
         completionTokens: Int? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        tokenEstimated: Bool = false
     ) {
         self.id = id
         self.usedAt = usedAt
@@ -476,6 +478,27 @@ struct AIUsageLog: Codable, FetchableRecord, PersistableRecord, Identifiable, Eq
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.errorMessage = errorMessage
+        self.tokenEstimated = tokenEstimated
+    }
+
+    // 兼容旧备份（无 tokenEstimated 字段）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        usedAt = try c.decodeIfPresent(Date.self, forKey: .usedAt) ?? Date()
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? ""
+        purpose = try c.decodeIfPresent(String.self, forKey: .purpose) ?? ""
+        success = try c.decodeIfPresent(Bool.self, forKey: .success) ?? true
+        cacheHit = try c.decodeIfPresent(Bool.self, forKey: .cacheHit) ?? false
+        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens)
+        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens)
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        tokenEstimated = try c.decodeIfPresent(Bool.self, forKey: .tokenEstimated) ?? false
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, usedAt, modelName, purpose, success, cacheHit
+        case promptTokens, completionTokens, errorMessage, tokenEstimated
     }
 }
 

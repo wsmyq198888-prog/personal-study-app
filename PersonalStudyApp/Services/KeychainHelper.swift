@@ -67,4 +67,5 @@ enum AISettingsKeys {
     // 轻量模型槽位（打标签），与主模型共用接口地址
     static let lightAPIKey = "ai_light_api_key"
     static let lightModelName = "ai_light_model_name"
+    static let streaming = "ai_streaming_enabled"
 }
