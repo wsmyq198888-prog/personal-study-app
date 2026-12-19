@@ -102,28 +102,43 @@ final class VoiceTutorController: NSObject, ObservableObject {
     }
 
     func toggleMute() {
+        // 任何状态都立刻生效：静音停识别，取消静音立刻恢复识别
         isMuted.toggle()
         if isMuted {
             stopRecognition()
             if state == .listening { state = .paused }
         } else {
+            if state == .paused || state == .idle { state = .listening }
             startRecognition()
-            if state == .paused { state = .listening }
         }
     }
 
-    /// 手动打断：立刻停朗读、取消生成、转聆听。
-    func interrupt() {
-        guard state == .speaking || state == .thinking else { return }
+    /// 手动打断：任何状态都立刻生效，禁止无反应。
+    /// 说话/思考中：停朗读、取消生成、转聆听；
+    /// 聆听/静音中：清掉半句、重启识别会话、切聆听等用户说话（静音时保持静音态）。
+    func interrupt(manual: Bool = true) {
         synthesizer.stopSpeaking(at: .immediate)
         streamTask?.cancel()
+        silenceTask?.cancel()
         spokenQueue.removeAll()
         sentenceBuffer = ""
         isSpeakingSentence = false
         generationFinished = true
         currentSpokenText = ""
-        state = .listening
-        if !isMuted { startRecognition() }
+        if manual { partialText = "" }
+        if isMuted {
+            state = .paused
+        } else {
+            state = .listening
+            if manual {
+                // 手动按下：重启识别会话，保证立刻是干净的聆听状态
+                stopRecognition()
+                startRecognition()
+            } else if recognitionTask == nil {
+                // 语音打断：识别会话继续跑，不丢用户正在说的话
+                startRecognition()
+            }
+        }
     }
 
     private func requestPermissions(completion: @escaping (Bool, String?) -> Void) {
@@ -379,7 +394,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
             }
             if isStop || heard.count >= 3 {
                 // 语音打断：立刻停朗读与生成，用户这句作为新一轮输入
-                interrupt()
+                interrupt(manual: false)
                 partialText = trimmed
                 scheduleSilenceFinalize()
             }
@@ -441,12 +456,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         state = .speaking
         currentSpokenText = next
         lastSpokenNormalized = normalized(next)
-        let utterance = AVSpeechUtterance(string: Self.speakable(next))
-        utterance.voice = Self.bestChineseVoice()
-        let rate = UserDefaults.standard.object(forKey: AISettingsKeys.voiceRate) as? Double ?? 0.52
-        utterance.rate = Float(min(max(rate, 0.35), 0.65))
-        utterance.pitchMultiplier = 1.0
-        synthesizer.speak(utterance)
+        synthesizer.speak(SageVoice.makeUtterance(Self.speakable(next)))
     }
 
     private func maybeFinishSpeaking() {
@@ -456,14 +466,6 @@ final class VoiceTutorController: NSObject, ObservableObject {
             currentSpokenText = ""
             if !isMuted { startRecognition() }
         }
-    }
-
-    private static func bestChineseVoice() -> AVSpeechSynthesisVoice? {
-        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("zh") }
-        // 优先高质量/增强音色
-        if let premium = voices.first(where: { $0.quality == .premium }) { return premium }
-        if let enhanced = voices.first(where: { $0.quality == .enhanced }) { return enhanced }
-        return AVSpeechSynthesisVoice(language: "zh-CN") ?? voices.first
     }
 
     /// 把公式与 Markdown 转成口语读法，避免念符号。
@@ -577,7 +579,7 @@ struct VoiceTutorView: View {
 
     var body: some View {
         ZStack {
-            AuroraBackground().ignoresSafeArea()
+            AuroraBackground().ignoresSafeArea().allowsHitTesting(false)
             VStack(spacing: 18) {
                 header
                 if let imageData = controller.imageData, let image = UIImage(data: imageData) {
@@ -683,6 +685,7 @@ struct VoiceTutorView: View {
             }
             .frame(height: 250)
         }
+        .allowsHitTesting(false)
     }
 
     private var orbIcon: String {
@@ -695,40 +698,103 @@ struct VoiceTutorView: View {
         }
     }
 
+    // 三按钮永远可点、永远不置灰：任何状态按下立刻生效
     private var controls: some View {
-        HStack(spacing: 28) {
+        HStack(spacing: 24) {
             controlButton(
                 icon: controller.isMuted ? "mic.slash.fill" : "mic.fill",
                 label: controller.isMuted ? "取消静音" : "静音",
-                color: .gray
+                color: controller.isMuted ? .orange : .gray
             ) {
                 controller.toggleMute()
             }
             controlButton(icon: "hand.raised.fill", label: "打断", color: .orange) {
                 controller.interrupt()
             }
-            .opacity(controller.state == .speaking || controller.state == .thinking ? 1 : 0.35)
             controlButton(icon: "phone.down.fill", label: "挂断", color: .red) {
                 controller.endCall()
                 dismiss()
             }
         }
         .padding(.bottom, 12)
+        .zIndex(10)
     }
 
     private func controlButton(icon: String, label: String, color: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.title2)
+                    .font(.system(size: 28, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 64, height: 64)
-                    .background(Circle().fill(color.opacity(0.9)))
+                    .frame(width: 72, height: 72)
+                    .background(Circle().fill(color.opacity(0.95)))
+                    .shadow(color: color.opacity(0.4), radius: 10, y: 4)
                 Text(label)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
             }
+            // 点击热区远大于图标本身，手指粗一点也点得中
+            .frame(width: 92, height: 104)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressableButtonStyle())
+        .buttonStyle(VoiceControlButtonStyle())
+        .accessibilityLabel(label)
+    }
+}
+
+/// 通话三按钮专用按压样式：按下立刻明显缩放+变亮+轻震动，反馈极其灵敏。
+struct VoiceControlButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.86 : 1)
+            .brightness(configuration.isPressed ? 0.12 : 0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.55), value: configuration.isPressed)
+            .sensoryFeedback(.impact(weight: .medium), trigger: configuration.isPressed) { _, isPressed in isPressed }
+    }
+}
+
+/// 语音讲题声音目录：手机已装的全部中文系统声音，高级/增强排前面。
+/// 用户在设置里选的声音持久保存；没选时自动用最好的高级中文声。
+enum SageVoice {
+    static var chineseVoices: [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("zh") }
+            .sorted { rank($0) < rank($1) || (rank($0) == rank($1) && $0.name < $1.name) }
+    }
+
+    private static func rank(_ voice: AVSpeechSynthesisVoice) -> Int {
+        switch voice.quality {
+        case .premium: return 0
+        case .enhanced: return 1
+        default: return 2
+        }
+    }
+
+    static func qualityLabel(_ voice: AVSpeechSynthesisVoice) -> String? {
+        switch voice.quality {
+        case .premium: return "高级"
+        case .enhanced: return "增强"
+        default: return nil
+        }
+    }
+
+    /// 当前生效的声音：用户选的优先（选的声音被删了自动回退），否则最好的高级中文声。
+    static func selectedVoice() -> AVSpeechSynthesisVoice? {
+        let saved = UserDefaults.standard.string(forKey: AISettingsKeys.voiceIdentifier) ?? ""
+        if !saved.isEmpty, let voice = AVSpeechSynthesisVoice(identifier: saved) {
+            return voice
+        }
+        return chineseVoices.first ?? AVSpeechSynthesisVoice(language: "zh-CN")
+    }
+
+    /// 自然参数：语速默认略慢（0.48）、音调适中，避免机械默认声。
+    static func makeUtterance(_ text: String, voice: AVSpeechSynthesisVoice? = nil) -> AVSpeechUtterance {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = voice ?? selectedVoice()
+        let rate = UserDefaults.standard.object(forKey: AISettingsKeys.voiceRate) as? Double ?? 0.48
+        utterance.rate = Float(min(max(rate, 0.35), 0.65))
+        let pitch = UserDefaults.standard.object(forKey: AISettingsKeys.voicePitch) as? Double ?? 1.0
+        utterance.pitchMultiplier = Float(min(max(pitch, 0.5), 2.0))
+        return utterance
     }
 }

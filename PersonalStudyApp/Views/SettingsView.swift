@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -11,7 +12,10 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.lightModelName) private var lightModelName = ""
     @AppStorage(AISettingsKeys.streaming) private var streamingEnabled = true
     @AppStorage(AISettingsKeys.voiceModelName) private var voiceModelName = ""
-    @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.52
+    @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.48
+    @AppStorage(AISettingsKeys.voiceIdentifier) private var voiceIdentifier = ""
+    @AppStorage(AISettingsKeys.voicePitch) private var voicePitch = 1.0
+    @State private var previewSynthesizer = AVSpeechSynthesizer()
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
     @AppStorage(ReviewSettingsKeys.reminderHour) private var reminderHour = 20
@@ -245,14 +249,78 @@ struct SettingsView: View {
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         LabeledContent("朗读语速") {
-                            Text(voiceRate < 0.47 ? "慢" : (voiceRate > 0.57 ? "快" : "适中"))
+                            Text(voiceRate < 0.46 ? "慢" : (voiceRate > 0.54 ? "快" : "适中"))
                                 .foregroundStyle(.secondary)
                         }
                         Slider(value: $voiceRate, in: 0.38...0.62, step: 0.01)
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("朗读音调") {
+                            Text(voicePitch < 0.95 ? "低沉" : (voicePitch > 1.05 ? "明亮" : "适中"))
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $voicePitch, in: 0.8...1.2, step: 0.01)
+                    }
                     Text("语音讲题默认用快速模型保证反应，带图的第一轮用主模型看图。讲几步会停下来问你懂了没有，你随时开口或点「打断」就能打断。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("语音讲题声音") {
+                    let voices = SageVoice.chineseVoices
+                    if voices.isEmpty {
+                        Text("手机里还没有中文声音。按下面引导下载高级声音后回来选。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(voices, id: \.identifier) { voice in
+                            HStack(spacing: 10) {
+                                Button {
+                                    voiceIdentifier = voice.identifier
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isCurrentVoice(voice) ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(isCurrentVoice(voice) ? Color.accentColor : Color.secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 6) {
+                                                Text(voice.name)
+                                                    .foregroundStyle(.primary)
+                                                if let label = SageVoice.qualityLabel(voice) {
+                                                    Text(label)
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(Capsule().fill(Color.orange.opacity(0.2)))
+                                                        .foregroundStyle(.orange)
+                                                }
+                                            }
+                                            Text(voice.language)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                                Button("试听") { previewVoice(voice) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                            }
+                        }
+                        if !voiceIdentifier.isEmpty {
+                            Button("恢复自动（最好的高级中文声）") { voiceIdentifier = "" }
+                        }
+                    }
+                    Text("想要更好听的声音：iPhone 设置 → 辅助功能 → 朗读内容 → 声音 → 中文，下载高级声音后回来这里选。高级声音明显比默认声音自然。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("打开系统设置下载声音", systemImage: "gearshape")
+                    }
                 }
 
                 Section("每日复习") {
@@ -382,6 +450,20 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    private func isCurrentVoice(_ voice: AVSpeechSynthesisVoice) -> Bool {
+        if !voiceIdentifier.isEmpty { return voiceIdentifier == voice.identifier }
+        // 自动模式：当前生效的最好声音打勾
+        return SageVoice.selectedVoice()?.identifier == voice.identifier
+    }
+
+    private func previewVoice(_ voice: AVSpeechSynthesisVoice) {
+        previewSynthesizer.stopSpeaking(at: .immediate)
+        // 试听用当前语速/音调滑杆值，所听即所得
+        UserDefaults.standard.set(voiceRate, forKey: AISettingsKeys.voiceRate)
+        UserDefaults.standard.set(voicePitch, forKey: AISettingsKeys.voicePitch)
+        previewSynthesizer.speak(SageVoice.makeUtterance("你好，我是 Sage。我们一起把这道题讲清楚，懂了没有？", voice: voice))
     }
 
     private func handleReminderToggle(_ enabled: Bool) {

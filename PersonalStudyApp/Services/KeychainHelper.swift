@@ -71,4 +71,7 @@ enum AISettingsKeys {
     // 语音讲题：快速模型与朗读语速
     static let voiceModelName = "ai_voice_model_name"
     static let voiceRate = "ai_voice_rate"
+    // 语音讲题声音：所选系统声音 identifier（空=自动选最好的高级中文声）与音调
+    static let voiceIdentifier = "ai_voice_identifier"
+    static let voicePitch = "ai_voice_pitch"
 }
