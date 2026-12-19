@@ -268,7 +268,7 @@ struct SettingsView: View {
                     NavigationLink {
                         DiagnosticLogView()
                     } label: {
-                        Label("诊断日志（查看/导出/清空）", systemImage: "stethoscope")
+                        Label("诊断（失败记录/一键导出报告）", systemImage: "stethoscope")
                     }
                     NavigationLink {
                         FormulaTestView()

@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 import CryptoKit
 
-// MARK: - 本地诊断日志（阶段1·稳定性）
+// MARK: - 本地诊断日志（阶段1·稳定性 + S00 失败可见）
 // 只记录任务 id / 阶段 / 耗时 / 模型 / 错误类型 / 返回片段截断。
 // 绝不记录密钥、完整图片、完整题目；片段统一截断并做密钥样式脱敏。
 
@@ -22,20 +22,26 @@ enum DiagnosticLog {
     static let maxRows = 500
     static let snippetLimit = 300
 
+    /// S00 统一任务 ID：实体任务沿用 material-/mistake-/bank-material- 前缀，
+    /// 无实体的一次性操作用 kind-8位短码，全部记录可按任务串联追踪。
+    static func newTaskId(kind: String = "task") -> String {
+        "\(kind)-\(UUID().uuidString.prefix(8).lowercased())"
+    }
+
+    /// 失败行判定：有错误类型，或阶段名含「失败」。
+    static func isFailure(_ entry: DiagnosticEntry) -> Bool {
+        !entry.errorType.isEmpty || entry.stage.contains("失败")
+    }
+
     static func sanitize(_ text: String) -> String {
         var t = text
-        // 脱敏：Bearer xxx / sk-xxx 样式一律抹掉
-        for marker in ["Bearer ", "bearer "] {
+        // 脱敏：Bearer xxx / sk-xxx 样式一律抹掉（全部出现处，不只第一个）
+        for marker in ["Bearer ", "bearer ", "sk-"] {
             while let range = t.range(of: marker) {
                 let tail = t[range.upperBound...]
                 let tokenEnd = tail.firstIndex(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" }) ?? tail.endIndex
                 t.replaceSubrange(range.lowerBound..<tokenEnd, with: "[已脱敏]")
             }
-        }
-        if let range = t.range(of: "sk-") {
-            let tail = t[range.upperBound...]
-            let tokenEnd = tail.firstIndex(where: { $0.isWhitespace || $0 == "\"" || $0 == "'" }) ?? tail.endIndex
-            t.replaceSubrange(range.lowerBound..<tokenEnd, with: "[已脱敏]")
         }
         t = t.replacingOccurrences(of: "\n", with: " ")
         if t.count > snippetLimit {
@@ -54,6 +60,8 @@ enum DiagnosticLog {
                        message: String = "",
                        snippet: String = "") {
         guard let writer = database.dbWriter else { return }
+        // S00：无任务 ID 的记录自动补统一任务 ID，不再有无主记录
+        let finalTaskId = taskId.isEmpty ? newTaskId() : taskId
         let duration = startedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
         let typeText: String
         if !errorType.isEmpty {
@@ -69,11 +77,15 @@ enum DiagnosticLog {
                 INSERT INTO diagnostic_logs
                 (id, taskId, stage, durationMs, model, errorType, message, snippet, createdAt)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, arguments: [UUID().uuidString, taskId, stage, duration, model,
+                """, arguments: [UUID().uuidString, finalTaskId, stage, duration, model,
                                  typeText, sanitize(msg), sanitize(snippet), Date()])
+            // S00：淘汰时失败行优先保留，首次失败原因不被普通日志冲掉；仍封顶 maxRows
             try db.execute(sql: """
                 DELETE FROM diagnostic_logs WHERE id NOT IN
-                (SELECT id FROM diagnostic_logs ORDER BY createdAt DESC LIMIT ?)
+                (SELECT id FROM diagnostic_logs
+                 ORDER BY (CASE WHEN errorType <> '' OR stage LIKE '%失败%' THEN 0 ELSE 1 END),
+                          createdAt DESC
+                 LIMIT ?)
                 """, arguments: [maxRows])
         }
     }
@@ -108,15 +120,34 @@ enum DiagnosticLog {
         }
     }
 
+    /// S00 一键导出诊断报告：版本/环境 + 失败摘要（每任务首次失败）+ 全量时间线。
+    /// 纯本地生成，不含密钥与完整资料；是否分享由用户手动决定，不默认上传。
     static func exportText(database: AppDatabase) -> String {
-        let entries = fetchAll(database: database, limit: maxRows)
+        let entries: [DiagnosticEntry] = fetchAll(database: database, limit: maxRows).reversed()
+        let failures = entries.filter { isFailure($0) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        var lines: [String] = ["Sage 诊断日志（本地导出，不含密钥与完整图片）",
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+        var lines: [String] = ["Sage 诊断报告（本地导出，不含密钥与完整资料）",
+                               "App 版本：\(appVersion)",
+                               "数据库版本：v\(AppDatabase.schemaVersion)",
                                "导出时间：\(formatter.string(from: Date()))",
-                               "共 \(entries.count) 条", ""]
-        for e in entries.reversed() {
+                               "共 \(entries.count) 条，失败 \(failures.count) 条",
+                               "",
+                               "【失败摘要（每个任务的首次失败）】"]
+        if failures.isEmpty {
+            lines.append("无失败记录")
+        } else {
+            var seenTasks = Set<String>()
+            for e in failures where seenTasks.insert(e.taskId).inserted {
+                let reason = e.message.isEmpty ? e.errorType : e.message
+                lines.append("[\(formatter.string(from: e.createdAt))] 任务=\(e.taskId) 步骤=\(e.stage) 原因=\(reason)")
+            }
+        }
+        lines.append("")
+        lines.append("【全部记录（时间正序）】")
+        for e in entries {
             var line = "[\(formatter.string(from: e.createdAt))] 阶段=\(e.stage)"
             if !e.taskId.isEmpty { line += " 任务=\(e.taskId)" }
             if e.durationMs > 0 { line += " 耗时=\(e.durationMs)ms" }
@@ -124,7 +155,7 @@ enum DiagnosticLog {
             if !e.errorType.isEmpty { line += " 错误类型=\(e.errorType)" }
             if !e.message.isEmpty { line += " 说明=\(e.message)" }
             if !e.snippet.isEmpty { line += " 片段=\(e.snippet)" }
-            lines.append(line)
+            lines.append((isFailure(e) ? "✗ " : "") + line)
         }
         return lines.joined(separator: "\n")
     }

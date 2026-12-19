@@ -533,6 +533,10 @@ final class AgentBankCenter: ObservableObject {
         let raw = try await collect(stream)
         var payload = AgentJSON.decode(ExtractedBankPayload.self, from: raw)
         if payload == nil {
+            // S00：首次解析失败先落记录再重试，首次原因不被重试结果覆盖
+            DiagnosticLog.record(database: database, taskId: "bank-material-\(material.id)",
+                                 stage: "题库提取首次解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: raw)
             let retryStream = AIService.streamChat(config: extractConfig,
                 messages: messages + [AIChatMessage(role: .user, text: "上次输出不是合法 JSON。只输出一个合法 JSON 对象，不要代码块，不要解释。")],
                 purpose: "agent-tag-bank-extract", contextId: material.id, useCache: false,

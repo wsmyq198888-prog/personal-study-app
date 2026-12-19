@@ -44,7 +44,13 @@ struct PersonalStudyApp: App {
                         try fm.copyItem(at: url, to: dest)
                         NotificationCenter.default.post(name: .pendingImportFile, object: dest)
                     } catch {
-                        // 拷贝失败不崩溃，用户可改用资料页「从文件导入」
+                        // 拷贝失败不崩溃，用户可改用资料页「从文件导入」；
+                        // S00：落失败记录，事后可查是哪一步出的问题
+                        DiagnosticLog.record(database: database,
+                                             taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                             stage: "外部文件导入失败：拷贝到沙盒出错",
+                                             error: error,
+                                             message: "文件《\(url.lastPathComponent)》拷贝失败，可改用资料页「从文件导入」")
                     }
                 }
         }

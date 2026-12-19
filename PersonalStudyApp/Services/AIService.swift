@@ -1005,6 +1005,11 @@ enum AIService {
                         usage: nil,
                         errorMessage: errorMessage
                     )
+                    // S00：AI 请求最终失败进诊断日志（断网/熔断/预算等），强退后仍可查
+                    DiagnosticLog.record(database: database,
+                                         taskId: DiagnosticLog.newTaskId(kind: "ai"),
+                                         stage: "AI请求失败（\(purpose)）",
+                                         model: config.model, error: finalError)
                     continuation.finish(throwing: finalError)
                 }
             }

@@ -1019,6 +1019,12 @@ struct ExamSplitView: View {
         }
 
         if images.isEmpty {
+            // S00：不可读文件落失败记录
+            DiagnosticLog.record(database: database,
+                                 taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                 stage: "切题导入失败：相册图片无法读取",
+                                 errorType: "unreadableFile",
+                                 message: "从相册选择的图片未能载入")
             showAlert("无法读取图片", "从相册选择的图片未能载入，请重试或从文件导入。")
         } else {
             addPages(images)
@@ -1052,6 +1058,12 @@ struct ExamSplitView: View {
         }
 
         if images.isEmpty {
+            // S00：不可读文件落失败记录
+            DiagnosticLog.record(database: database,
+                                 taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                 stage: "切题导入失败：文件无法读取",
+                                 errorType: "unreadableFile",
+                                 message: "未能从所选文件中读取到图片或 PDF 页面")
             showAlert("无法读取文件", "未能从所选文件中读取到图片或 PDF 页面。")
         } else {
             addPages(images)

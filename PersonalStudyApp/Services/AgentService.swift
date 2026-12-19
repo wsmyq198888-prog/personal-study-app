@@ -667,6 +667,10 @@ final class AgentCenter: ObservableObject {
 
         var draft = AgentJSON.decode(MaterialOrganizeDraft.self, from: buffer)
         if draft == nil {
+            // S00：首次解析失败先落记录再重试，首次原因不被重试结果覆盖
+            DiagnosticLog.record(database: database, taskId: "material-\(materialId)",
+                                 stage: "资料整理首次解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: buffer)
             // 降级重试一次：明确要求只输出 JSON，不走缓存
             updateJob(jobId, statusText: "AI 返回格式不对，正在重试…")
             var retryBuffer = ""
@@ -955,6 +959,10 @@ final class AgentCenter: ObservableObject {
 
         var draft = AgentJSON.decode(MistakeAnalysisDraft.self, from: buffer)
         if draft == nil {
+            // S00：首次解析失败先落记录再重试，首次原因不被重试结果覆盖
+            DiagnosticLog.record(database: database, taskId: "mistake-\(mistakeId)",
+                                 stage: "错题分析首次解析失败", model: config.model,
+                                 errorType: "parseFailed", snippet: buffer)
             updateJob(jobId, statusText: "AI 返回格式不对，正在重试…")
             var retryBuffer = ""
             let retryStream = AIService.streamChat(config: config,

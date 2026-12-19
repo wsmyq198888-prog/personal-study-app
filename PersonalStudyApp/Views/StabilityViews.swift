@@ -1,93 +1,31 @@
 import SwiftUI
 
-// MARK: - 诊断日志（设置内查看 / 导出 / 清空）
+// MARK: - 诊断页（S00：失败记录 / 一键导出诊断报告 / 清空）
 
 struct DiagnosticLogView: View {
     @EnvironmentObject private var database: AppDatabase
     @State private var entries: [DiagnosticEntry] = []
     @State private var showShare = false
     @State private var showClearConfirm = false
+    @State private var failuresOnly = false
+
+    private var failures: [DiagnosticEntry] {
+        entries.filter { DiagnosticLog.isFailure($0) }
+    }
+
+    private var visibleEntries: [DiagnosticEntry] {
+        failuresOnly ? failures : entries
+    }
 
     var body: some View {
         List {
-            Section {
-                Text("记录导入、识别、整理、建库、错题分析、复习等关键步骤的阶段、耗时、模型和错误类型，返回内容只留截断片段。不记录密钥和完整图片。出问题时导出发给开发者就能定位。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button {
-                        showShare = true
-                    } label: {
-                        Label("导出日志", systemImage: "square.and.arrow.up")
-                    }
-                    .disabled(entries.isEmpty)
-                    Spacer()
-                    Button(role: .destructive) {
-                        showClearConfirm = true
-                    } label: {
-                        Label("清空", systemImage: "trash")
-                    }
-                    .disabled(entries.isEmpty)
-                }
+            headerSection
+            if !failuresOnly {
+                failureSection
             }
-            if entries.isEmpty {
-                Section {
-                    Text("还没有日志。导入一份资料或分析一道错题后，这里会留下记录。")
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Section("最近 \(entries.count) 条") {
-                    ForEach(entries) { entry in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(entry.stage)
-                                    .font(.subheadline.weight(.semibold))
-                                if !entry.errorType.isEmpty {
-                                    Text(entry.errorType)
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Color.orange.opacity(0.2)))
-                                        .foregroundStyle(.orange)
-                                }
-                                Spacer()
-                                Text(timeText(entry.createdAt))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if !entry.message.isEmpty {
-                                Text(entry.message)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            HStack(spacing: 10) {
-                                if entry.durationMs > 0 {
-                                    Text("耗时 \(entry.durationMs)ms")
-                                }
-                                if !entry.model.isEmpty {
-                                    Text(entry.model)
-                                }
-                                if !entry.taskId.isEmpty {
-                                    Text("任务 \(entry.taskId)")
-                                        .lineLimit(1)
-                                }
-                            }
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            if !entry.snippet.isEmpty {
-                                Text(entry.snippet)
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(3)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
+            allSection
         }
-        .navigationTitle("诊断日志")
+        .navigationTitle("诊断")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { reload() }
         .sheet(isPresented: $showShare) {
@@ -102,6 +40,117 @@ struct DiagnosticLogView: View {
         } message: {
             Text("只删日志，不影响学习数据。")
         }
+    }
+
+    @ViewBuilder
+    private var headerSection: some View {
+        Section {
+            Text("记录导入、识别、整理、建库、错题分析、AI 请求等关键步骤的任务编号、阶段、耗时、模型和失败原因，返回内容只留截断片段。不记录密钥和完整图片，也不会自动上传。出问题时一键导出诊断报告发给开发者就能定位。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            HStack {
+                Button {
+                    showShare = true
+                } label: {
+                    Label("一键导出诊断报告", systemImage: "square.and.arrow.up")
+                }
+                .disabled(entries.isEmpty)
+                Spacer()
+                Button(role: .destructive) {
+                    showClearConfirm = true
+                } label: {
+                    Label("清空", systemImage: "trash")
+                }
+                .disabled(entries.isEmpty)
+            }
+            Toggle("只看失败记录", isOn: $failuresOnly)
+        }
+    }
+
+    @ViewBuilder
+    private var failureSection: some View {
+        Section("失败记录（\(failures.count)）") {
+            if failures.isEmpty {
+                Text("暂无失败记录。断网、文件读不出、AI 返回格式不对等失败都会记在这里，强制退出 App 后也还在。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(failures) { entry in
+                    entryRow(entry)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var allSection: some View {
+        if entries.isEmpty {
+            Section {
+                Text("还没有日志。导入一份资料或分析一道错题后，这里会留下记录。")
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            Section(failuresOnly ? "失败记录明细" : "最近 \(visibleEntries.count) 条") {
+                ForEach(visibleEntries) { entry in
+                    entryRow(entry)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func entryRow(_ entry: DiagnosticEntry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if DiagnosticLog.isFailure(entry) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                Text(entry.stage)
+                    .font(.subheadline.weight(.semibold))
+                if !entry.errorType.isEmpty {
+                    Text(entry.errorType)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.orange.opacity(0.2)))
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+                Text(timeText(entry.createdAt))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !entry.message.isEmpty {
+                Text(entry.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                if entry.durationMs > 0 {
+                    Text("耗时 \(entry.durationMs)ms")
+                }
+                if !entry.model.isEmpty {
+                    Text(entry.model)
+                }
+                if !entry.taskId.isEmpty {
+                    Text("任务 \(entry.taskId)")
+                        .lineLimit(1)
+                        .textSelection(.enabled)
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            if !entry.snippet.isEmpty {
+                Text(entry.snippet)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     private func reload() {

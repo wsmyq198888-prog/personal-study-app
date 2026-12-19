@@ -370,9 +370,20 @@ struct MaterialImportView: View {
             progressText = "正在读取照片…"
             do {
                 guard let data = try await item.loadTransferable(type: Data.self),
-                      let image = UIImage(data: data) else { continue }
+                      let image = UIImage(data: data) else {
+                    // S00：相册图片读不出落失败记录
+                    DiagnosticLog.record(database: database,
+                                         taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                         stage: "资料导入失败：相册图片无法读取",
+                                         errorType: "unreadableFile",
+                                         message: "所选相册图片无法载入，已跳过")
+                    continue
+                }
                 pages.append(PendingImportPage(image: image, embeddedText: ""))
             } catch {
+                DiagnosticLog.record(database: database,
+                                     taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                     stage: "资料导入失败：相册读取出错", error: error)
                 alert = .error(chineseErrorMessage(error))
             }
         }
@@ -396,7 +407,15 @@ struct MaterialImportView: View {
                     UIImage(contentsOfFile: url.path)
                 }.value
                 if accessing { url.stopAccessingSecurityScopedResource() }
-                guard let image else { continue }
+                guard let image else {
+                    // S00：不可读图片落失败记录，不再静默跳过
+                    DiagnosticLog.record(database: database,
+                                         taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                         stage: "资料导入失败：图片无法读取",
+                                         errorType: "unreadableFile",
+                                         message: "文件《\(url.lastPathComponent)》无法读取为图片，已跳过")
+                    continue
+                }
                 pages.append(PendingImportPage(image: image, embeddedText: ""))
             }
         }
@@ -407,6 +426,12 @@ struct MaterialImportView: View {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         guard let document = PDFDocument(url: url) else {
+            // S00：不可读文件落失败记录（具体步骤+文件名），不只弹框
+            DiagnosticLog.record(database: database,
+                                 taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                 stage: "资料导入失败：PDF无法打开",
+                                 errorType: "unreadableFile",
+                                 message: "文件《\(url.lastPathComponent)》无法打开，可能是文件损坏或格式不支持")
             alert = .error("无法打开这个 PDF 文件")
             return
         }

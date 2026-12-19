@@ -461,6 +461,12 @@ struct MistakeEditorView: View {
             defer { photoItem = nil }
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let picked = UIImage(data: data) else {
+                // S00：相册图片读不出落失败记录，不再静默返回
+                DiagnosticLog.record(database: database,
+                                     taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                     stage: "错题导入失败：相册图片无法读取",
+                                     errorType: "unreadableFile",
+                                     message: "所选相册图片无法载入")
                 return
             }
             setImage(picked)
@@ -483,6 +489,12 @@ struct MistakeEditorView: View {
         if let image = picked {
             setImage(image)
         } else {
+            // S00：不可读文件落失败记录
+            DiagnosticLog.record(database: database,
+                                 taskId: DiagnosticLog.newTaskId(kind: "import"),
+                                 stage: "错题导入失败：文件无法读取",
+                                 errorType: "unreadableFile",
+                                 message: "文件《\(url.lastPathComponent)》无法读取为图片或 PDF 首页")
             alertMessage = "无法读取所选文件"
             showAlert = true
         }

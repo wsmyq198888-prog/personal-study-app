@@ -34,7 +34,7 @@ targets:
       path: PersonalStudyApp/Info.plist
       properties:
         CFBundleDisplayName: Sage
-        CFBundleShortVersionString: "1.7.3"
+        CFBundleShortVersionString: "1.8.0"
         CFBundleVersion: "1"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
@@ -60,7 +60,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qixi.personalstudyapp
-        MARKETING_VERSION: "1.7.3"
+        MARKETING_VERSION: "1.8.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
