@@ -21,7 +21,7 @@ final class AppDatabase: ObservableObject {
     @Published private(set) var dataVersion = 0
     @Published private(set) var setupError: String?
     private(set) var dbWriter: DatabaseWriter?
-    static let schemaVersion = 2
+    static let schemaVersion = 3
 
     init() {
         do {
@@ -263,6 +263,14 @@ final class AppDatabase: ObservableObject {
             try db.alter(table: "materials") { t in
                 t.add(column: "tagsJSON", .text).notNull().defaults(to: "[]")
                 t.add(column: "urlString", .text).notNull().defaults(to: "")
+            }
+        }
+
+        migrator.registerMigration("v3") { db in
+            // 错题标签与解析（第3步错题本）
+            try db.alter(table: "mistakes") { t in
+                t.add(column: "explanationText", .text).notNull().defaults(to: "")
+                t.add(column: "tagsJSON", .text).notNull().defaults(to: "[]")
             }
         }
 

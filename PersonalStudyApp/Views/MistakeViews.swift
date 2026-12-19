@@ -1,0 +1,1274 @@
+import SwiftUI
+import PhotosUI
+import VisionKit
+import PDFKit
+import UIKit
+
+private enum MistakeEditorSheet: Identifiable {
+    case scanner
+    case filePicker
+    case crop
+
+    var id: Int {
+        switch self {
+        case .scanner: return 0
+        case .filePicker: return 1
+        case .crop: return 2
+        }
+    }
+}
+
+private enum MistakeCropMath {
+    static func aspectFitRect(imageSize: CGSize, in container: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, container.width > 0, container.height > 0 else {
+            return .zero
+        }
+        let scale = min(container.width / imageSize.width, container.height / imageSize.height)
+        let width = imageSize.width * scale
+        let height = imageSize.height * scale
+        let x = (container.width - width) / 2.0
+        let y = (container.height - height) / 2.0
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+struct MistakeEditorView: View {
+
+    private let existing: Mistake?
+    private let onSaved: () -> Void
+
+    @EnvironmentObject private var database: AppDatabase
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    @State private var subject: Subject
+    @State private var grade: String
+    @State private var chapter: String
+    @State private var tagsText: String
+    @State private var questionText: String
+    @State private var questionLatex: String
+    @State private var myWrongAnswer: String
+    @State private var correctAnswer: String
+    @State private var explanationText: String
+    @State private var errorReason: ErrorReason
+    @State private var knowledgePointsText: String
+    @State private var mastery: MasteryStatus
+    @State private var reflection: String
+
+    @State private var currentImage: UIImage?
+    @State private var didLoadImage = false
+    @State private var imageChanged = false
+    @State private var imageRemoved = false
+    @State private var oldImagePath: String
+    @State private var cropSourceImage: UIImage?
+
+    @State private var isOCRing = false
+    @State private var photoItem: PhotosPickerItem?
+    @State private var activeSheet: MistakeEditorSheet?
+
+    @State private var isSaving = false
+    @State private var showAlert = false
+    @State private var alertMessage = ""
+
+    private let gradeOptions: [String] = ["", "高一上", "高一下", "高二上", "高二下", "高三上", "高三下"]
+
+    init(existing: Mistake? = nil, defaultSubject: Subject? = nil, onSaved: @escaping () -> Void) {
+        self.existing = existing
+        self.onSaved = onSaved
+        _subject = State(initialValue: existing?.subject ?? defaultSubject ?? .math)
+        _grade = State(initialValue: existing?.grade ?? "")
+        _chapter = State(initialValue: existing?.chapter ?? "")
+        _tagsText = State(initialValue: (existing?.tags ?? []).joined(separator: "，"))
+        _questionText = State(initialValue: existing?.questionText ?? "")
+        _questionLatex = State(initialValue: existing?.questionLatex ?? "")
+        _myWrongAnswer = State(initialValue: existing?.myWrongAnswer ?? "")
+        _correctAnswer = State(initialValue: existing?.correctAnswer ?? "")
+        _explanationText = State(initialValue: existing?.explanationText ?? "")
+        _errorReason = State(initialValue: existing?.errorReason ?? .concept)
+        _knowledgePointsText = State(initialValue: (existing?.knowledgePoints ?? []).joined(separator: "，"))
+        _mastery = State(initialValue: existing?.mastery ?? .notMastered)
+        _reflection = State(initialValue: existing?.reflection ?? "")
+        _oldImagePath = State(initialValue: existing?.imagePath ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                imageSection
+                basicSection
+                questionSection
+                answerSection
+                reasonSection
+                reflectionSection
+            }
+            .scrollContentBackground(.hidden)
+            .background(AuroraBackground().ignoresSafeArea())
+            .navigationTitle(existing == nil ? "录入错题" : "编辑错题")
+            .navigationBarTitleDisplayMode(.inline)
+            .tint(AppTheme.accent(scheme))
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("保存") { save() }
+                    }
+                }
+            }
+            .sheet(item: $activeSheet) { sheet in
+                sheetContent(sheet)
+            }
+            .alert("提示", isPresented: $showAlert) {
+                Button("好", role: .cancel) { }
+            } message: {
+                Text(alertMessage)
+            }
+            .onAppear {
+                loadStoredImageIfNeeded()
+            }
+            .onChange(of: photoItem) { _, newValue in
+                handlePhotoItem(newValue)
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    @ViewBuilder
+    private var imageSection: some View {
+        Section {
+            if let img = currentImage {
+                VStack(alignment: .leading, spacing: 10) {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity)
+                        .frame(maxHeight: 260)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    if isOCRing {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在识别文字…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        Button("裁剪") {
+                            cropSourceImage = img
+                            activeSheet = .crop
+                        }
+                        Button("重新识别") {
+                            runOCR(for: img, overwrite: true)
+                        }
+                        .disabled(isOCRing)
+                        Button("移除", role: .destructive) {
+                            removeImage()
+                        }
+                    }
+                    .font(.footnote)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 4)
+            } else {
+                HStack(spacing: 12) {
+                    if VNDocumentCameraViewController.isSupported {
+                        imageEntryButton(title: "扫描", icon: "doc.viewfinder") {
+                            activeSheet = .scanner
+                        }
+                    }
+                    PhotosPicker(selection: $photoItem, matching: .images, photoLibrary: .shared()) {
+                        entryLabel(title: "相册", icon: "photo.on.rectangle")
+                    }
+                    .buttonStyle(.plain)
+                    imageEntryButton(title: "文件", icon: "folder") {
+                        activeSheet = .filePicker
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+        } header: {
+            Text("题目图片")
+        } footer: {
+            Text("题目文字与图片至少填写一项。")
+        }
+    }
+
+    @ViewBuilder
+    private var basicSection: some View {
+        Section("基本信息") {
+            Picker("科目", selection: $subject) {
+                ForEach(Subject.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            Picker("年级学期", selection: $grade) {
+                ForEach(gradeOptions, id: \.self) { item in
+                    Text(item.isEmpty ? "未选择" : item).tag(item)
+                }
+            }
+            TextField("章节", text: $chapter)
+            TextField("标签（逗号或空格分隔）", text: $tagsText)
+        }
+    }
+
+    @ViewBuilder
+    private var questionSection: some View {
+        Section("题目内容") {
+            TextEditor(text: $questionText)
+                .frame(minHeight: 90)
+            let trimmed = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                LatexTextView(text: questionText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(
+                        Color(uiColor: .secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var answerSection: some View {
+        Section("答案与解析") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("我的答案").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $myWrongAnswer)
+                    .frame(minHeight: 60)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("正确答案").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $correctAnswer)
+                    .frame(minHeight: 60)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("解析").font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $explanationText)
+                    .frame(minHeight: 60)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var reasonSection: some View {
+        Section("错因与掌握") {
+            Picker("错因", selection: $errorReason) {
+                ForEach(ErrorReason.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            TextField("知识点（逗号分隔）", text: $knowledgePointsText)
+            Picker("掌握状态", selection: $mastery) {
+                ForEach(MasteryStatus.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var reflectionSection: some View {
+        Section("反思") {
+            TextEditor(text: $reflection)
+                .frame(minHeight: 50)
+        }
+    }
+
+    // MARK: - Sheet content
+
+    @ViewBuilder
+    private func sheetContent(_ sheet: MistakeEditorSheet) -> some View {
+        switch sheet {
+        case .scanner:
+            DocumentScannerView(onFinish: { images in
+                activeSheet = nil
+                if let first = images.first {
+                    setImage(first)
+                }
+            }, onCancel: {
+                activeSheet = nil
+            })
+        case .filePicker:
+            DocumentPickerView(onPick: { urls in
+                activeSheet = nil
+                handlePickedFiles(urls)
+            }, onCancel: {
+                activeSheet = nil
+            })
+        case .crop:
+            if let source = cropSourceImage {
+                ImageCropView(image: source, onCrop: { cropped in
+                    activeSheet = nil
+                    cropSourceImage = nil
+                    setImage(cropped)
+                }, onCancel: {
+                    activeSheet = nil
+                    cropSourceImage = nil
+                })
+            } else {
+                Color.clear
+            }
+        }
+    }
+
+    // MARK: - Image helpers
+
+    private func imageEntryButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            entryLabel(title: title, icon: icon)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func entryLabel(title: String, icon: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title3)
+            Text(title).font(.footnote)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .background(
+            Color(uiColor: .secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    private func loadStoredImageIfNeeded() {
+        guard !didLoadImage else { return }
+        didLoadImage = true
+        guard currentImage == nil, !oldImagePath.isEmpty else { return }
+        currentImage = ImageStore.loadImage(fileName: oldImagePath)
+    }
+
+    private func setImage(_ image: UIImage) {
+        currentImage = image
+        imageChanged = true
+        imageRemoved = false
+        runOCR(for: image, overwrite: false)
+    }
+
+    private func removeImage() {
+        currentImage = nil
+        imageChanged = true
+        imageRemoved = true
+    }
+
+    private func handlePhotoItem(_ item: PhotosPickerItem?) {
+        guard let item else { return }
+        Task { @MainActor in
+            defer { photoItem = nil }
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let picked = UIImage(data: data) else {
+                return
+            }
+            setImage(picked)
+        }
+    }
+
+    private func handlePickedFiles(_ urls: [URL]) {
+        guard let url = urls.first else { return }
+        var picked: UIImage?
+        if url.pathExtension.lowercased() == "pdf" {
+            if let document = PDFDocument(url: url), let page = document.page(at: 0) {
+                let bounds = page.bounds(for: .mediaBox)
+                let width = max(bounds.width * 2.0, 1400)
+                let height = max(bounds.height * 2.0, 1400)
+                picked = page.thumbnail(of: CGSize(width: width, height: height), for: .mediaBox)
+            }
+        } else {
+            picked = UIImage(contentsOfFile: url.path)
+        }
+        if let image = picked {
+            setImage(image)
+        } else {
+            alertMessage = "无法读取所选文件"
+            showAlert = true
+        }
+    }
+
+    private func runOCR(for image: UIImage, overwrite: Bool) {
+        isOCRing = true
+        Task { @MainActor in
+            let recognized = await OCRService.recognize(image: image)
+            isOCRing = false
+            let text = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            if overwrite {
+                questionText = text
+            } else if questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                questionText = text
+            }
+        }
+    }
+
+    // MARK: - Saving
+
+    private func save() {
+        guard !isSaving else { return }
+
+        let trimmedQuestion = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedQuestion.isEmpty && currentImage == nil {
+            alertMessage = "请填写题目文字或添加题目图片"
+            showAlert = true
+            return
+        }
+
+        isSaving = true
+
+        var newImagePath = existing?.imagePath ?? ""
+        if imageRemoved {
+            newImagePath = ""
+        } else if imageChanged, let image = currentImage {
+            do {
+                newImagePath = try ImageStore.save(image: image)
+            } catch {
+                isSaving = false
+                alertMessage = "图片保存失败：\(error.localizedDescription)"
+                showAlert = true
+                return
+            }
+        }
+
+        var mistake = existing ?? Mistake()
+        mistake.subject = subject
+        mistake.subjectRaw = subject.rawValue
+        mistake.grade = grade
+        mistake.chapter = chapter.trimmingCharacters(in: .whitespacesAndNewlines)
+        mistake.questionText = questionText
+        mistake.questionLatex = questionLatex
+        mistake.myWrongAnswer = myWrongAnswer
+        mistake.correctAnswer = correctAnswer
+        mistake.explanationText = explanationText
+        mistake.errorReason = errorReason
+        mistake.errorReasonRaw = errorReason.rawValue
+        mistake.knowledgePoints = parseList(knowledgePointsText)
+        mistake.mastery = mastery
+        mistake.masteryRaw = mastery.rawValue
+        mistake.reflection = reflection
+        mistake.tagsJSON = encodeJSON(parseList(tagsText))
+        mistake.imagePath = newImagePath
+
+        do {
+            if existing == nil {
+                let now = Date()
+                if mistake.id.isEmpty {
+                    mistake.id = UUID().uuidString
+                }
+                mistake.createdAt = now
+                mistake.updatedAt = now
+                mistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: now) ?? now
+                mistake.lastReviewDate = nil
+                mistake.intervalDays = 1
+                mistake.consecutiveCorrect = 0
+                mistake.wrongCount = 1
+                mistake.reviewCount = 0
+                try database.saveMistake(mistake)
+            } else {
+                mistake.updatedAt = Date()
+                try database.updateMistake(mistake)
+            }
+
+            if !oldImagePath.isEmpty && oldImagePath != newImagePath {
+                ImageStore.delete(fileName: oldImagePath)
+            }
+
+            database.bumpDataVersion()
+            onSaved()
+            dismiss()
+        } catch {
+            isSaving = false
+            alertMessage = "保存失败：\(error.localizedDescription)"
+            showAlert = true
+        }
+    }
+
+    // MARK: - Parsing helpers
+
+    private func parseList(_ text: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",，、;；/|\n\t ")
+        let parts = text.components(separatedBy: separators)
+        var result: [String] = []
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private func encodeJSON(_ items: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(items),
+              let string = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return string
+    }
+}
+
+struct ImageCropView: View {
+
+    let image: UIImage
+    let onCrop: (UIImage) -> Void
+    let onCancel: () -> Void
+
+    @State private var cropRect: CGRect = .zero
+    @State private var imageRect: CGRect = .zero
+    @State private var didInit = false
+    @State private var lastContainerSize: CGSize = .zero
+    @State private var moveActive = false
+    @State private var moveStartRect: CGRect = .zero
+    @State private var resizeActive = false
+    @State private var resizeStartRect: CGRect = .zero
+
+    private let minCropSize: CGFloat = 60
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { geo in
+                ZStack {
+                    Color.black
+
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+
+                    Path { path in
+                        path.addRect(CGRect(origin: .zero, size: geo.size))
+                        path.addRect(cropRect)
+                    }
+                    .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+                    .allowsHitTesting(false)
+
+                    Rectangle()
+                        .stroke(Color.white, lineWidth: 1.5)
+                        .frame(width: cropRect.width, height: cropRect.height)
+                        .position(x: cropRect.midX, y: cropRect.midY)
+                        .allowsHitTesting(false)
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.001))
+                        .frame(width: cropRect.width, height: cropRect.height)
+                        .position(x: cropRect.midX, y: cropRect.midY)
+                        .gesture(moveGesture)
+
+                    ZStack {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 18, height: 18)
+                        Circle()
+                            .stroke(Color.black.opacity(0.25), lineWidth: 1)
+                            .frame(width: 18, height: 18)
+                    }
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    .position(x: cropRect.maxX, y: cropRect.maxY)
+                    .gesture(resizeGesture)
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .onAppear {
+                    updateLayout(container: geo.size)
+                }
+                .onChange(of: geo.size) { _, newValue in
+                    updateLayout(container: newValue)
+                }
+            }
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("裁剪图片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onCancel() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("使用") { performCrop() }
+                }
+            }
+        }
+    }
+
+    // MARK: - Gestures
+
+    private var moveGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if !moveActive {
+                    moveActive = true
+                    moveStartRect = cropRect
+                }
+                let start = moveStartRect
+                guard start.width > 0, start.height > 0 else { return }
+                let minX = imageRect.minX
+                let minY = imageRect.minY
+                let maxX = max(minX, imageRect.maxX - start.width)
+                let maxY = max(minY, imageRect.maxY - start.height)
+                var x = start.minX + value.translation.width
+                var y = start.minY + value.translation.height
+                x = min(max(x, minX), maxX)
+                y = min(max(y, minY), maxY)
+                cropRect = CGRect(x: x, y: y, width: start.width, height: start.height)
+            }
+            .onEnded { _ in
+                moveActive = false
+                moveStartRect = .zero
+            }
+    }
+
+    private var resizeGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                if !resizeActive {
+                    resizeActive = true
+                    resizeStartRect = cropRect
+                }
+                let start = resizeStartRect
+                guard start.width > 0, start.height > 0 else { return }
+                let maxWidth = max(minCropSize, imageRect.maxX - start.minX)
+                let maxHeight = max(minCropSize, imageRect.maxY - start.minY)
+                var width = start.width + value.translation.width
+                var height = start.height + value.translation.height
+                width = min(max(width, minCropSize), maxWidth)
+                height = min(max(height, minCropSize), maxHeight)
+                cropRect = CGRect(x: start.minX, y: start.minY, width: width, height: height)
+            }
+            .onEnded { _ in
+                resizeActive = false
+                resizeStartRect = .zero
+            }
+    }
+
+    // MARK: - Layout
+
+    private func updateLayout(container: CGSize) {
+        let rect = MistakeCropMath.aspectFitRect(imageSize: image.size, in: container)
+        imageRect = rect
+        guard rect.width > 1, rect.height > 1 else { return }
+        if !didInit || lastContainerSize != container {
+            didInit = true
+            lastContainerSize = container
+            cropRect = rect.insetBy(dx: rect.width * 0.1, dy: rect.height * 0.1)
+        }
+    }
+
+    // MARK: - Crop
+
+    private func performCrop() {
+        guard imageRect.width > 1, imageRect.height > 1,
+              cropRect.width > 1, cropRect.height > 1 else {
+            return
+        }
+        let scaleX = image.size.width / imageRect.width
+        let scaleY = image.size.height / imageRect.height
+        var rectInImage = CGRect(
+            x: (cropRect.minX - imageRect.minX) * scaleX,
+            y: (cropRect.minY - imageRect.minY) * scaleY,
+            width: cropRect.width * scaleX,
+            height: cropRect.height * scaleY
+        )
+        let bounds = CGRect(origin: .zero, size: image.size)
+        rectInImage = rectInImage.intersection(bounds)
+        guard rectInImage.width > 1, rectInImage.height > 1 else { return }
+
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = image.scale
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: rectInImage.size, format: format)
+        let cropped = renderer.image { _ in
+            image.draw(at: CGPoint(x: -rectInImage.minX, y: -rectInImage.minY))
+        }
+        onCrop(cropped)
+    }
+}
+struct MistakeDetailView: View {
+    private let mistakeId: String
+
+    @EnvironmentObject private var database: AppDatabase
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var mistake: Mistake
+    @State private var logs: [ReviewLog] = []
+    @State private var mode: Int
+    @State private var showEdit = false
+    @State private var showRedo = false
+    @State private var showDelete = false
+    @State private var zoomImage: UIImage? = nil
+    @State private var errorMessage: String? = nil
+    @State private var isDeleted = false
+
+    init(mistakeId: String, initialMistake: Mistake) {
+        self.mistakeId = mistakeId
+        _mistake = State(initialValue: initialMistake)
+        _mode = State(initialValue: initialMistake.imagePath.isEmpty ? 1 : 0)
+    }
+
+    var body: some View {
+        ZStack {
+            AuroraBackground()
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    if isDeleted {
+                        GlassCard {
+                            Text("这道错题已删除")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 24)
+                        }
+                    } else {
+                        mistakeHeaderCard
+                        mistakeQuestionCard
+                        mistakeAnswerCards
+                        mistakeRedoButton
+                        mistakeLogsCard
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+            }
+        }
+        .navigationTitle("错题详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showEdit = true
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .disabled(isDeleted)
+
+                Menu {
+                    Button(role: .destructive) {
+                        showDelete = true
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .disabled(isDeleted)
+            }
+        }
+        .sheet(isPresented: $showEdit) {
+            MistakeEditorView(existing: mistake) {
+                refresh()
+            }
+        }
+        .sheet(isPresented: $showRedo) {
+            MistakeRedoView(mistake: mistake) {
+                refresh()
+            }
+        }
+        .sheet(isPresented: Binding(get: { zoomImage != nil },
+                                    set: { newValue in if !newValue { zoomImage = nil } })) {
+            if let image = zoomImage {
+                ZoomImageView(image: image)
+            }
+        }
+        .confirmationDialog("确定删除这道错题吗？", isPresented: $showDelete, titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                deleteCurrentMistake()
+            }
+            Button("取消", role: .cancel) { }
+        }
+        .alert("出错了", isPresented: Binding(get: { errorMessage != nil },
+                                             set: { newValue in if !newValue { errorMessage = nil } })) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .onAppear {
+            refresh()
+        }
+        .onChange(of: database.dataVersion) { _, _ in
+            refresh()
+        }
+    }
+
+    // MARK: - Cards
+
+    private var mistakeHeaderCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    SubjectBadge(subject: mistake.subject)
+                    MasteryBadge(status: mistake.mastery, subject: mistake.subject)
+                    Spacer()
+                }
+                Text(mistake.errorReason.rawValue)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if !mistake.tags.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(mistake.tags, id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                            }
+                        }
+                    }
+                }
+                Text(mistakeNextReviewText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(mistakeStatsText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var mistakeQuestionCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                if !mistake.imagePath.isEmpty {
+                    Picker("", selection: $mode) {
+                        Text("原图").tag(0)
+                        Text("干净版").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if mode == 0, let image = ImageStore.loadImage(fileName: mistake.imagePath) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .onTapGesture {
+                            zoomImage = image
+                        }
+                } else {
+                    if mistake.questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("暂无题目内容")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        LatexTextView(text: mistake.questionText)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var mistakeAnswerCards: some View {
+        if !mistake.correctAnswer.isEmpty {
+            mistakeInfoCard(title: "正确答案") {
+                LatexTextView(text: mistake.correctAnswer)
+            }
+        }
+        if !mistake.myWrongAnswer.isEmpty {
+            mistakeInfoCard(title: "我的答案") {
+                Text(mistake.myWrongAnswer)
+                    .font(.body)
+            }
+        }
+        if !mistake.explanationText.isEmpty {
+            mistakeInfoCard(title: "解析") {
+                LatexTextView(text: mistake.explanationText)
+            }
+        }
+        if !mistake.reflection.isEmpty {
+            mistakeInfoCard(title: "反思") {
+                Text(mistake.reflection)
+                    .font(.body)
+            }
+        }
+    }
+
+    private func mistakeInfoCard<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var mistakeRedoButton: some View {
+        Button {
+            showRedo = true
+        } label: {
+            Text("开始重做")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    @ViewBuilder
+    private var mistakeLogsCard: some View {
+        if !logs.isEmpty {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("复习记录")
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(logs) { log in
+                        HStack(spacing: 8) {
+                            Text(mistakeFormatDateTime(log.reviewedAt))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(log.result.rawValue)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(mistakeResultColor(log.result))
+                            Spacer()
+                            Text("\(log.timeSeconds)秒")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var mistakeNextReviewText: String {
+        if mistake.mastery == MasteryStatus.mastered {
+            return "已掌握"
+        }
+        return "下次复习 \(mistakeFormatMonthDay(mistake.nextReviewDate))"
+    }
+
+    private var mistakeStatsText: String {
+        "错\(mistake.wrongCount)次·复习\(mistake.reviewCount)次·连续做对\(mistake.consecutiveCorrect)次"
+    }
+
+    private func mistakeResultColor(_ result: ReviewResult) -> Color {
+        switch result {
+        case .independent:
+            return .green
+        case .hinted:
+            return .orange
+        case .wrong:
+            return .red
+        }
+    }
+
+    private func mistakeFormatMonthDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+
+    private func mistakeFormatDateTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: date)
+    }
+
+    private func refresh() {
+        guard let updated = database.fetchMistake(id: mistakeId) else {
+            isDeleted = true
+            logs = []
+            return
+        }
+        isDeleted = false
+        mistake = updated
+        logs = database.fetchReviewLogs(mistakeId: mistakeId)
+        if updated.imagePath.isEmpty {
+            mode = 1
+        }
+    }
+
+    private func deleteCurrentMistake() {
+        do {
+            let files = try database.deleteMistake(id: mistakeId)
+            for file in files where !file.isEmpty {
+                ImageStore.delete(fileName: file)
+            }
+            if !mistake.imagePath.isEmpty {
+                ImageStore.delete(fileName: mistake.imagePath)
+            }
+            if !mistake.cleanImagePath.isEmpty {
+                ImageStore.delete(fileName: mistake.cleanImagePath)
+            }
+            database.bumpDataVersion()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct MistakeRedoView: View {
+    private let mistake: Mistake
+    private let onFinished: () -> Void
+
+    @EnvironmentObject private var database: AppDatabase
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var revealed = false
+    @State private var submitted = false
+    @State private var resultMistake: Mistake? = nil
+    @State private var startDate = Date()
+    @State private var elapsed = 0
+    @State private var submitting = false
+    @State private var mode: Int
+    @State private var errorMessage: String? = nil
+    @State private var showError = false
+
+    init(mistake: Mistake, onFinished: @escaping () -> Void) {
+        self.mistake = mistake
+        self.onFinished = onFinished
+        _mode = State(initialValue: mistake.imagePath.isEmpty ? 1 : 0)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    mistakeRedoQuestionCard
+
+                    if !revealed {
+                        mistakeRevealButton
+                    } else {
+                        mistakeRedoAnswerCard
+                        if !submitted {
+                            mistakeAssessmentRow
+                        }
+                    }
+
+                    if submitted {
+                        mistakeFeedbackCard
+                        mistakeFinishButton
+                    }
+                }
+                .padding(16)
+            }
+            .background(AuroraBackground())
+            .navigationTitle("重做")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !submitted {
+                        Button("取消") {
+                            dismiss()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    TimelineView(.periodic(from: Date(), by: 1)) { context in
+                        Text("\(mistakeDisplaySeconds(at: context.date))秒")
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .alert("出错了", isPresented: $showError) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+        }
+    }
+
+    // MARK: - Cards
+
+    private var mistakeRedoQuestionCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                if !mistake.imagePath.isEmpty {
+                    Picker("", selection: $mode) {
+                        Text("原图").tag(0)
+                        Text("干净版").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if mode == 0, let image = ImageStore.loadImage(fileName: mistake.imagePath) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    if mistake.questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("暂无题目内容")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        LatexTextView(text: mistake.questionText)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var mistakeRevealButton: some View {
+        Button {
+            revealed = true
+        } label: {
+            Text("看答案")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    private var mistakeRedoAnswerCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("正确答案")
+                    .font(.subheadline.weight(.semibold))
+                if mistake.correctAnswer.isEmpty {
+                    Text("未填写")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LatexTextView(text: mistake.correctAnswer)
+                }
+
+                Text("解析")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.top, 4)
+                if mistake.explanationText.isEmpty {
+                    Text("未填写")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LatexTextView(text: mistake.explanationText)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var mistakeAssessmentRow: some View {
+        HStack(spacing: 10) {
+            mistakeAssessmentButton("独立做对", color: .green) {
+                submitReview(.independent)
+            }
+            mistakeAssessmentButton("提示后做对", color: .orange) {
+                submitReview(.hinted)
+            }
+            mistakeAssessmentButton("做错", color: .red) {
+                submitReview(.wrong)
+            }
+        }
+    }
+
+    private func mistakeAssessmentButton(_ title: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(color)
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+        .disabled(submitting || submitted)
+    }
+
+    private var mistakeFeedbackCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(mistakeFeedbackTitle)
+                    .font(.headline)
+                if let updated = resultMistake {
+                    Text("当前间隔 \(updated.intervalDays) 天")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var mistakeFeedbackTitle: String {
+        guard let updated = resultMistake else { return "已完成" }
+        if updated.mastery == MasteryStatus.mastered {
+            return "已掌握"
+        }
+        return "下次复习 \(mistakeFormatMonthDay(updated.nextReviewDate))"
+    }
+
+    private var mistakeFinishButton: some View {
+        Button {
+            dismiss()
+            onFinished()
+        } label: {
+            Text("完成")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    // MARK: - Helpers
+
+    private func mistakeDisplaySeconds(at date: Date) -> Int {
+        if submitted {
+            return elapsed
+        }
+        let seconds = Int(date.timeIntervalSince(startDate))
+        return max(0, seconds)
+    }
+
+    private func mistakeFormatMonthDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+
+    private func submitReview(_ result: ReviewResult) {
+        guard !submitted, !submitting else { return }
+        let seconds = max(0, Int(Date().timeIntervalSince(startDate)))
+        elapsed = seconds
+        submitting = true
+        do {
+            let updated = try database.applyReview(mistakeId: mistake.id, result: result, timeSeconds: seconds)
+            resultMistake = updated
+            submitted = true
+            database.bumpDataVersion()
+        } catch {
+            errorMessage = error.localizedDescription
+            showError = true
+        }
+        submitting = false
+    }
+}

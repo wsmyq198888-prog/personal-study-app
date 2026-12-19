@@ -470,7 +470,7 @@ private extension MaterialImportView {
 
 /// 系统文件选择器。asCopy: true 让系统负责拷贝文件（含 iCloud 未下载文件的下载），
 /// 避免 SwiftUI fileImporter 从 sheet 内呈现时不回调、以及安全作用域问题。
-private struct DocumentPickerView: UIViewControllerRepresentable {
+struct DocumentPickerView: UIViewControllerRepresentable {
     var onPick: ([URL]) -> Void
     var onCancel: () -> Void
 
@@ -746,7 +746,7 @@ struct MaterialDetailView: View {
     }
 }
 
-private struct ZoomImageView: View {
+struct ZoomImageView: View {
     let image: UIImage
     @Environment(\.dismiss) private var dismiss
 

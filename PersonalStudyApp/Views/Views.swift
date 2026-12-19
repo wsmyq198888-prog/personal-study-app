@@ -626,6 +626,10 @@ struct MistakesView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var mistakes: [Mistake] = []
+    @State private var searchText = ""
+    @State private var reasonFilter: ErrorReason? = nil
+    @State private var masteryFilter: MasteryStatus? = nil
+    @State private var showEditor = false
 
     var body: some View {
         NavigationStack {
@@ -635,24 +639,31 @@ struct MistakesView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         filterChips
+                        reasonChips
+                        masteryChips
 
                         if mistakes.isEmpty {
                             EmptyStateView(
                                 icon: "checklist",
-                                title: filter == .all ? "还没有错题" : "没有符合条件的错题",
+                                title: isFiltering ? "没有符合条件的错题" : "还没有错题",
                                 message: emptyMessage,
-                                actionTitle: nil,
-                                action: nil
+                                actionTitle: "录入错题",
+                                action: { showEditor = true }
                             )
+                            .padding(.top, 32)
                         } else {
                             ForEach(Array(mistakes.enumerated()), id: \.element.id) { index, mistake in
-                                if index == 0 {
-                                    heroMistakeCard(mistake)
-                                        .staggeredEntrance(index: index)
-                                } else {
-                                    compactMistakeCard(mistake)
-                                        .staggeredEntrance(index: index)
+                                NavigationLink {
+                                    MistakeDetailView(mistakeId: mistake.id, initialMistake: mistake)
+                                } label: {
+                                    if index == 0 {
+                                        heroMistakeCard(mistake)
+                                    } else {
+                                        compactMistakeCard(mistake)
+                                    }
                                 }
+                                .buttonStyle(.plain)
+                                .staggeredEntrance(index: index)
                             }
                         }
                     }
@@ -663,6 +674,23 @@ struct MistakesView: View {
             }
             .navigationTitle("错题")
             .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, prompt: "搜索题目、章节、标签、知识点")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showEditor = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                    }
+                    .accessibilityLabel("录入错题")
+                }
+            }
+            .sheet(isPresented: $showEditor) {
+                MistakeEditorView(defaultSubject: defaultSubject) {
+                    reload()
+                }
+            }
             .onAppear {
                 reload()
             }
@@ -672,8 +700,27 @@ struct MistakesView: View {
             .onChange(of: filter) { _, _ in
                 reload()
             }
+            .onChange(of: searchText) { _, _ in
+                reload()
+            }
+            .onChange(of: reasonFilter) { _, _ in
+                reload()
+            }
+            .onChange(of: masteryFilter) { _, _ in
+                reload()
+            }
             .sensoryFeedback(.selection, trigger: filter)
         }
+    }
+
+    private var isFiltering: Bool {
+        filter != .all || reasonFilter != nil || masteryFilter != nil
+            || !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var defaultSubject: Subject? {
+        if case .subject(let subject) = filter { return subject }
+        return nil
     }
 
     private var filterChips: some View {
@@ -716,6 +763,52 @@ struct MistakesView: View {
         }
     }
 
+    private var reasonChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(
+                    title: "全部错因",
+                    icon: "list.bullet",
+                    color: AppTheme.accent(colorScheme),
+                    isSelected: reasonFilter == nil,
+                    action: { reasonFilter = nil }
+                )
+                ForEach(ErrorReason.allCases, id: \.rawValue) { reason in
+                    FilterChip(
+                        title: reason.rawValue,
+                        icon: "tag",
+                        color: .orange,
+                        isSelected: reasonFilter == reason,
+                        action: { reasonFilter = reasonFilter == reason ? nil : reason }
+                    )
+                }
+            }
+        }
+    }
+
+    private var masteryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                FilterChip(
+                    title: "全部状态",
+                    icon: "circle.grid.2x2",
+                    color: AppTheme.accent(colorScheme),
+                    isSelected: masteryFilter == nil,
+                    action: { masteryFilter = nil }
+                )
+                ForEach(MasteryStatus.allCases, id: \.rawValue) { status in
+                    FilterChip(
+                        title: status.rawValue,
+                        icon: status == .mastered ? "checkmark.seal" : "arrow.triangle.2.circlepath",
+                        color: status == .mastered ? .green : AppTheme.accent(colorScheme),
+                        isSelected: masteryFilter == status,
+                        action: { masteryFilter = masteryFilter == status ? nil : status }
+                    )
+                }
+            }
+        }
+    }
+
     private func heroMistakeCard(_ mistake: Mistake) -> some View {
         GlassCard(
             radius: 24,
@@ -725,7 +818,7 @@ struct MistakesView: View {
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Text("最新错题")
+                    Text(dueLabel(mistake))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(AppTheme.subjectColor(mistake.subject, colorScheme))
                         .padding(.horizontal, 10)
@@ -740,22 +833,23 @@ struct MistakesView: View {
                     MasteryBadge(status: mistake.mastery, subject: mistake.subject)
                 }
 
-                Text(questionTextOrPlaceholder(mistake.questionText))
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(3)
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(questionTextOrPlaceholder(mistake.questionText))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
 
-                if !mistake.errorReasonRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(mistake.errorReasonRaw)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                }
+                        Text(metaLine(mistake))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                if !joinedKnowledge(mistake.knowledgePoints).isEmpty {
-                    Text(joinedKnowledge(mistake.knowledgePoints))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    thumbnail(mistake, size: 64)
                 }
 
                 HStack(spacing: 8) {
@@ -764,6 +858,12 @@ struct MistakesView: View {
                     Text("错\(mistake.wrongCount)次 · 复习\(mistake.reviewCount)次")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 0)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
             }
         }
@@ -776,38 +876,75 @@ struct MistakesView: View {
             level: .thin,
             glow: AppTheme.subjectColor(mistake.subject, colorScheme)
         ) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    SubjectBadge(subject: mistake.subject)
-                    MasteryBadge(status: mistake.mastery, subject: mistake.subject)
-                    Spacer(minLength: 0)
-                }
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        SubjectBadge(subject: mistake.subject)
+                        MasteryBadge(status: mistake.mastery, subject: mistake.subject)
+                        Spacer(minLength: 0)
+                        Text(dueLabel(mistake))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
 
-                Text(questionTextOrPlaceholder(mistake.questionText))
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
+                    Text(questionTextOrPlaceholder(mistake.questionText))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
 
-                if !mistake.errorReasonRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(mistake.errorReasonRaw)
+                    Text(metaLine(mistake))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                thumbnail(mistake, size: 52)
             }
         }
     }
 
-    private var emptyMessage: String {
-        switch filter {
-        case .all:
-            return "错题录入将在第 3 步开放，录入后按间隔进入每日复习。"
-        case .subject(let subject):
-            return "\(subject.rawValue)还没有错题，或都已完成复习。"
-        case .notMastered:
-            return "所有错题都掌握啦，继续保持。"
-        case .due:
-            return "今天没有到期待复习的错题。"
+    @ViewBuilder
+    private func thumbnail(_ mistake: Mistake, size: CGFloat) -> some View {
+        if !mistake.imagePath.isEmpty, let image = ImageStore.loadImage(fileName: mistake.imagePath) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size, height: size)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+    }
+
+    private func metaLine(_ mistake: Mistake) -> String {
+        var parts: [String] = []
+        if !mistake.chapter.isEmpty { parts.append(mistake.chapter) }
+        parts.append(mistake.errorReasonRaw)
+        let tags = mistake.tags.map { "#\($0)" }
+        parts.append(contentsOf: tags)
+        let knowledge = joinedKnowledge(mistake.knowledgePoints)
+        if !knowledge.isEmpty { parts.append(knowledge) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func dueLabel(_ mistake: Mistake) -> String {
+        if mistake.mastery == .mastered { return "已掌握" }
+        let calendar = Calendar.current
+        if calendar.isDateInToday(mistake.nextReviewDate) || mistake.nextReviewDate < calendar.startOfDay(for: Date()) {
+            return "今天待复习"
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日复习"
+        return formatter.string(from: mistake.nextReviewDate)
+    }
+
+    private var emptyMessage: String {
+        if isFiltering {
+            return "换个筛选或搜索词试试，也可以直接录入一道新错题。"
+        }
+        return "把做错的题拍下来录入，标好错因，这里会按 1/3/7/14/30 天间隔排好复习。"
     }
 
     private func setFilter(_ newFilter: MistakeFilter) {
@@ -817,7 +954,12 @@ struct MistakesView: View {
     }
 
     private func reload() {
-        mistakes = database.fetchMistakes(filter: filter)
+        mistakes = database.fetchMistakes(
+            filter: filter,
+            searchText: searchText,
+            errorReason: reasonFilter,
+            mastery: masteryFilter
+        )
     }
 }
 

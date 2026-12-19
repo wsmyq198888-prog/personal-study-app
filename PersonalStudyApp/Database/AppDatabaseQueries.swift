@@ -10,7 +10,7 @@ extension AppDatabase {
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
 
             var stats = TodayStats()
-            stats.dueCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ?", arguments: [tomorrowStart])) ?? 0
+            stats.dueCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE nextReviewDate < ? AND masteryRaw <> ?", arguments: [tomorrowStart, MasteryStatus.mastered.rawValue])) ?? 0
             stats.mistakeTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes")) ?? 0
             stats.notMasteredCount = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM mistakes WHERE masteryRaw = ?", arguments: ["未掌握"])) ?? 0
             stats.materialTotal = (try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM materials")) ?? 0
@@ -95,6 +95,10 @@ extension AppDatabase {
     }
 
     func fetchMistakes(filter: MistakeFilter) -> [Mistake] {
+        fetchMistakes(filter: filter, searchText: "", errorReason: nil, mastery: nil)
+    }
+
+    func fetchMistakes(filter: MistakeFilter, searchText: String, errorReason: ErrorReason?, mastery: MasteryStatus?) -> [Mistake] {
         guard let dbWriter else { return [] }
         var sql = "SELECT * FROM mistakes WHERE 1=1"
         var args: [DatabaseValueConvertible] = []
@@ -106,19 +110,143 @@ extension AppDatabase {
             sql += " AND subjectRaw = ?"
             args.append(subject.rawValue)
         case .notMastered:
-            sql += " AND masteryRaw = '未掌握'"
+            sql += " AND masteryRaw = ?"
+            args.append(MasteryStatus.notMastered.rawValue)
         case .due:
             let calendar = Calendar.current
             let todayStart = calendar.startOfDay(for: Date())
             let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
-            sql += " AND nextReviewDate < ?"
+            sql += " AND nextReviewDate < ? AND masteryRaw <> ?"
             args.append(tomorrowStart)
+            args.append(MasteryStatus.mastered.rawValue)
         }
 
-        sql += " ORDER BY createdAt DESC"
+        if let errorReason {
+            sql += " AND errorReasonRaw = ?"
+            args.append(errorReason.rawValue)
+        }
+        if let mastery {
+            sql += " AND masteryRaw = ?"
+            args.append(mastery.rawValue)
+        }
+
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            let like = "%\(q)%"
+            if q.count >= 3 {
+                let escaped = q.replacingOccurrences(of: "\"", with: "\"\"")
+                let pattern = "\"\(escaped)\""
+                sql += " AND (questionText LIKE ? OR chapter LIKE ? OR tagsJSON LIKE ? OR knowledgePointsJSON LIKE ? OR correctAnswer LIKE ? OR explanationText LIKE ? OR id IN (SELECT mistakeId FROM mistakes_fts WHERE mistakes_fts MATCH ?))"
+                for _ in 0..<6 { args.append(like) }
+                args.append(pattern)
+            } else {
+                sql += " AND (questionText LIKE ? OR chapter LIKE ? OR tagsJSON LIKE ? OR knowledgePointsJSON LIKE ? OR correctAnswer LIKE ? OR explanationText LIKE ?)"
+                for _ in 0..<6 { args.append(like) }
+            }
+        }
+
+        sql += " ORDER BY nextReviewDate ASC, createdAt DESC"
         return (try? dbWriter.read { db in
             try Mistake.fetchAll(db, sql: sql, arguments: StatementArguments(args))
         }) ?? []
+    }
+
+    // MARK: - 错题本（第3步）
+
+    func saveMistake(_ mistake: Mistake) throws {
+        try write { db in try mistake.insert(db) }
+    }
+
+    func updateMistake(_ mistake: Mistake) throws {
+        try write { db in try mistake.update(db) }
+    }
+
+    func fetchMistake(id: String) -> Mistake? {
+        guard let dbWriter else { return nil }
+        return try? dbWriter.read { db in try Mistake.fetchOne(db, key: id) }
+    }
+
+    /// 删除错题（复习日志级联删除），返回需删除的图片文件名
+    func deleteMistake(id: String) throws -> [String] {
+        try write { db in
+            var files: [String] = []
+            if let mistake = try Mistake.fetchOne(db, key: id) {
+                if !mistake.imagePath.isEmpty { files.append(mistake.imagePath) }
+                if !mistake.cleanImagePath.isEmpty { files.append(mistake.cleanImagePath) }
+            }
+            try db.execute(sql: "DELETE FROM mistakes WHERE id = ?", arguments: [id])
+            return files
+        }
+    }
+
+    func fetchReviewLogs(mistakeId: String) -> [ReviewLog] {
+        guard let dbWriter else { return [] }
+        return (try? dbWriter.read { db in
+            try ReviewLog.fetchAll(db, sql: "SELECT * FROM review_logs WHERE mistakeId = ? ORDER BY reviewedAt DESC", arguments: [mistakeId])
+        }) ?? []
+    }
+
+    /// 记录一次重做自评并按间隔规则更新掌握状态。
+    /// 间隔 1/3/7/14/30：独立做对升一档；提示后做对保持；做错重置 1 天。
+    /// 连续两次独立做对且两次间隔 >= 3 天判定已掌握。
+    func applyReview(mistakeId: String, result: ReviewResult, timeSeconds: Int) throws -> Mistake {
+        try write { db in
+            guard var mistake = try Mistake.fetchOne(db, key: mistakeId) else {
+                throw NSError(domain: "AppDatabase", code: 3, userInfo: [NSLocalizedDescriptionKey: "错题不存在，可能已被删除"])
+            }
+            let now = Date()
+            let calendar = Calendar.current
+            let intervals = [1, 3, 7, 14, 30]
+            let previousReviewDate = mistake.lastReviewDate
+
+            var log = ReviewLog()
+            log.mistakeId = mistakeId
+            log.reviewedAt = now
+            log.resultRaw = result.rawValue
+            log.timeSeconds = max(0, timeSeconds)
+            try log.insert(db)
+
+            mistake.reviewCount += 1
+            mistake.totalTimeSeconds += max(0, timeSeconds)
+            mistake.lastReviewDate = now
+            mistake.updatedAt = now
+
+            switch result {
+            case .independent:
+                mistake.consecutiveCorrect += 1
+                let gapDays: Int
+                if let previousReviewDate {
+                    gapDays = calendar.dateComponents([.day], from: calendar.startOfDay(for: previousReviewDate), to: calendar.startOfDay(for: now)).day ?? 0
+                } else {
+                    gapDays = 0
+                }
+                if mistake.consecutiveCorrect >= 2 && gapDays >= 3 {
+                    mistake.masteryRaw = MasteryStatus.mastered.rawValue
+                    mistake.intervalDays = 30
+                } else {
+                    if mistake.masteryRaw == MasteryStatus.notMastered.rawValue {
+                        mistake.masteryRaw = MasteryStatus.reviewing.rawValue
+                    }
+                    let currentIndex = intervals.firstIndex(of: mistake.intervalDays) ?? 0
+                    mistake.intervalDays = intervals[min(currentIndex + 1, intervals.count - 1)]
+                }
+            case .hinted:
+                mistake.consecutiveCorrect = 0
+                if mistake.masteryRaw != MasteryStatus.mastered.rawValue {
+                    mistake.masteryRaw = MasteryStatus.reviewing.rawValue
+                }
+                if !intervals.contains(mistake.intervalDays) { mistake.intervalDays = 1 }
+            case .wrong:
+                mistake.consecutiveCorrect = 0
+                mistake.wrongCount += 1
+                mistake.intervalDays = 1
+                mistake.masteryRaw = MasteryStatus.reviewing.rawValue
+            }
+
+            mistake.nextReviewDate = calendar.date(byAdding: .day, value: mistake.intervalDays, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(Double(mistake.intervalDays) * 86_400)
+            try mistake.update(db)
+            return mistake
+        }
     }
 
     func counts() -> (materials: Int, mistakes: Int, pages: Int, cards: Int) {

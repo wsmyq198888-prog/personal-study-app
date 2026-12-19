@@ -162,6 +162,8 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
     var knowledgePointsJSON: String = "[]"
     var masteryRaw: String = MasteryStatus.notMastered.rawValue
     var reflection: String = ""
+    var explanationText: String = ""
+    var tagsJSON: String = "[]"
     var imagePath: String = ""
     var cleanImagePath: String = ""
     var sourceMaterialId: String?
@@ -189,6 +191,8 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         knowledgePointsJSON: String = "[]",
         masteryRaw: String = MasteryStatus.notMastered.rawValue,
         reflection: String = "",
+        explanationText: String = "",
+        tagsJSON: String = "[]",
         imagePath: String = "",
         cleanImagePath: String = "",
         sourceMaterialId: String? = nil,
@@ -215,6 +219,8 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         self.knowledgePointsJSON = knowledgePointsJSON
         self.masteryRaw = masteryRaw
         self.reflection = reflection
+        self.explanationText = explanationText
+        self.tagsJSON = tagsJSON
         self.imagePath = imagePath
         self.cleanImagePath = cleanImagePath
         self.sourceMaterialId = sourceMaterialId
@@ -228,6 +234,49 @@ struct Mistake: Codable, FetchableRecord, PersistableRecord, Identifiable, Equat
         self.totalTimeSeconds = totalTimeSeconds
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    // 兼容旧备份（无 explanationText/tagsJSON 字段）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        subjectRaw = try c.decodeIfPresent(String.self, forKey: .subjectRaw) ?? Subject.chinese.rawValue
+        grade = try c.decodeIfPresent(String.self, forKey: .grade) ?? ""
+        chapter = try c.decodeIfPresent(String.self, forKey: .chapter) ?? ""
+        questionText = try c.decodeIfPresent(String.self, forKey: .questionText) ?? ""
+        questionLatex = try c.decodeIfPresent(String.self, forKey: .questionLatex) ?? ""
+        myWrongAnswer = try c.decodeIfPresent(String.self, forKey: .myWrongAnswer) ?? ""
+        correctAnswer = try c.decodeIfPresent(String.self, forKey: .correctAnswer) ?? ""
+        errorReasonRaw = try c.decodeIfPresent(String.self, forKey: .errorReasonRaw) ?? ErrorReason.other.rawValue
+        knowledgePointsJSON = try c.decodeIfPresent(String.self, forKey: .knowledgePointsJSON) ?? "[]"
+        masteryRaw = try c.decodeIfPresent(String.self, forKey: .masteryRaw) ?? MasteryStatus.notMastered.rawValue
+        reflection = try c.decodeIfPresent(String.self, forKey: .reflection) ?? ""
+        explanationText = try c.decodeIfPresent(String.self, forKey: .explanationText) ?? ""
+        tagsJSON = try c.decodeIfPresent(String.self, forKey: .tagsJSON) ?? "[]"
+        imagePath = try c.decodeIfPresent(String.self, forKey: .imagePath) ?? ""
+        cleanImagePath = try c.decodeIfPresent(String.self, forKey: .cleanImagePath) ?? ""
+        sourceMaterialId = try c.decodeIfPresent(String.self, forKey: .sourceMaterialId)
+        sourcePageId = try c.decodeIfPresent(String.self, forKey: .sourcePageId)
+        consecutiveCorrect = try c.decodeIfPresent(Int.self, forKey: .consecutiveCorrect) ?? 0
+        wrongCount = try c.decodeIfPresent(Int.self, forKey: .wrongCount) ?? 1
+        reviewCount = try c.decodeIfPresent(Int.self, forKey: .reviewCount) ?? 0
+        intervalDays = try c.decodeIfPresent(Int.self, forKey: .intervalDays) ?? 1
+        nextReviewDate = try c.decodeIfPresent(Date.self, forKey: .nextReviewDate) ?? Date()
+        lastReviewDate = try c.decodeIfPresent(Date.self, forKey: .lastReviewDate)
+        totalTimeSeconds = try c.decodeIfPresent(Int.self, forKey: .totalTimeSeconds) ?? 0
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, subjectRaw, grade, chapter, questionText, questionLatex, myWrongAnswer, correctAnswer
+        case errorReasonRaw, knowledgePointsJSON, masteryRaw, reflection, explanationText, tagsJSON
+        case imagePath, cleanImagePath, sourceMaterialId, sourcePageId, consecutiveCorrect, wrongCount
+        case reviewCount, intervalDays, nextReviewDate, lastReviewDate, totalTimeSeconds, createdAt, updatedAt
+    }
+
+    var tags: [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(tagsJSON.utf8))) ?? []
     }
 
     var subject: Subject {

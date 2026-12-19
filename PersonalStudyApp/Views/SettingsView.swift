@@ -151,7 +151,7 @@ struct SettingsView: View {
 
                 Section("关于") {
                     LabeledContent("版本") {
-                        Text("0.2.0")
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0")
                             .monospaced()
                             .foregroundStyle(.secondary)
                     }
