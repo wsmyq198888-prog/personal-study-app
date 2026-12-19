@@ -265,6 +265,7 @@ struct KnowledgePointDetailView: View {
     @State private var cards: [KnowledgeCard] = []
 
     @State private var showRedo = false
+    @State private var showSimilar = false
     @State private var redoMistakes: [Mistake] = []
     @State private var redoIndex = 0
     @State private var redoResults: [String: ReviewResult] = [:]
@@ -282,6 +283,7 @@ struct KnowledgePointDetailView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     headerCard
                     redoSection
+                    similarSection
                     mistakesSection
                     cardsSection
                 }
@@ -297,11 +299,36 @@ struct KnowledgePointDetailView: View {
         .onChange(of: database.dataVersion) { _, _ in
             reloadData()
         }
+        .sheet(isPresented: $showSimilar) {
+            if let seed = mistakes.first {
+                SimilarQuestionsView(mistake: seed, knowledgePoint: stat.name)
+            }
+        }
         .fullScreenCover(isPresented: $showRedo, onDismiss: {
             database.bumpDataVersion()
             reloadData()
         }) {
             redoCover
+        }
+    }
+
+    @ViewBuilder
+    private var similarSection: some View {
+        if !mistakes.isEmpty {
+            Button {
+                showSimilar = true
+            } label: {
+                Label("举一反三 · 生成同类题", systemImage: "wand.and.stars")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AppTheme.accent(colorScheme))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(AppTheme.accent(colorScheme).opacity(0.12))
+                    )
+            }
+            .buttonStyle(PressableButtonStyle())
         }
     }
 

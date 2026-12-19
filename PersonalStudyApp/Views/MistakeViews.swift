@@ -700,6 +700,7 @@ struct MistakeDetailView: View {
     @State private var showEdit = false
     @State private var showRedo = false
     @State private var showCardEditor = false
+    @State private var showSimilar = false
     @State private var showDelete = false
     @State private var zoomImage: UIImage? = nil
     @State private var errorMessage: String? = nil
@@ -730,6 +731,7 @@ struct MistakeDetailView: View {
                         mistakeAnswerCards
                         mistakeRedoButton
                         mistakeCardButton
+                        mistakeSimilarButton
                         mistakeLogsCard
                     }
                 }
@@ -769,6 +771,9 @@ struct MistakeDetailView: View {
             MistakeRedoView(mistake: mistake) {
                 refresh()
             }
+        }
+        .sheet(isPresented: $showSimilar) {
+            SimilarQuestionsView(mistake: mistake)
         }
         .sheet(isPresented: $showCardEditor) {
             KnowledgeCardEditorView(prefill: cardDraft) {
@@ -939,6 +944,23 @@ struct MistakeDetailView: View {
             showCardEditor = true
         } label: {
             Label("生成知识卡", systemImage: "rectangle.stack.badge.plus")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppTheme.accent(colorScheme))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(AppTheme.accent(colorScheme).opacity(0.12))
+                )
+        }
+        .buttonStyle(PressableButtonStyle())
+    }
+
+    private var mistakeSimilarButton: some View {
+        Button {
+            showSimilar = true
+        } label: {
+            Label("举一反三 · 生成同类题", systemImage: "wand.and.stars")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AppTheme.accent(colorScheme))
                 .frame(maxWidth: .infinity)

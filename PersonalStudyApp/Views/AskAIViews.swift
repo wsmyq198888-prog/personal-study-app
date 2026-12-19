@@ -94,6 +94,8 @@ struct AskAIView: View {
     @State private var photoItem: PhotosPickerItem?
 
     @State private var showClearConfirm: Bool = false
+    @State private var showConfigAlert: Bool = false
+    @FocusState private var inputFocused: Bool
     @State private var alertItem: AlertItem?
     @State private var previewItem: ImagePreviewItem?
     @State private var mistakePayload: MistakePayload?
@@ -107,7 +109,6 @@ struct AskAIView: View {
     @State private var pendingSendImage: Data?
 
     private var canSend: Bool {
-        guard config.isConfigured else { return false }
         if !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         if pendingImageData != nil { return true }
         return false
@@ -230,6 +231,14 @@ struct AskAIView: View {
         }
         .alert(item: $alertItem) { item in
             Alert(title: Text("提示"), message: Text(item.text), dismissButton: .default(Text("好")))
+        }
+        .alert("先配置 AI 接口", isPresented: $showConfigAlert) {
+            Button("去设置配置") {
+                showSettings = true
+            }
+            Button("稍后再说", role: .cancel) {}
+        } message: {
+            Text("问 AI 需要先在设置里填写 B.AI 密钥（接口地址和模型已预填）。配置好就能拍题、打字和基于资料提问。")
         }
         .navigationTitle("问 AI")
         .navigationBarTitleDisplayMode(.inline)
@@ -442,9 +451,28 @@ struct AskAIView: View {
                 .font(.headline)
 
             VStack(spacing: 10) {
-                hintRow(icon: "camera.viewfinder", text: "拍一张题目照片，我来帮你拆解")
-                hintRow(icon: "keyboard", text: "直接打字描述你的疑问")
-                hintRow(icon: "doc.text", text: "基于某份资料提问，答案更贴合")
+                hintRow(icon: "camera.viewfinder", text: "拍一张题目照片，我来帮你拆解") {
+                    if config.isConfigured {
+                        showCamera = true
+                    } else {
+                        showConfigAlert = true
+                    }
+                }
+                hintRow(icon: "keyboard", text: "直接打字描述你的疑问") {
+                    if config.isConfigured {
+                        inputFocused = true
+                    } else {
+                        showConfigAlert = true
+                    }
+                }
+                hintRow(icon: "doc.text", text: "基于某份资料提问，答案更贴合") {
+                    if config.isConfigured {
+                        useMaterialSearch = true
+                        showMaterialPicker = true
+                    } else {
+                        showConfigAlert = true
+                    }
+                }
             }
             .padding(.top, 4)
         }
@@ -452,7 +480,8 @@ struct AskAIView: View {
         .padding(.bottom, 30)
     }
 
-    private func hintRow(icon: String, text: String) -> some View {
+    private func hintRow(icon: String, text: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.footnote)
@@ -466,6 +495,8 @@ struct AskAIView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressableButtonStyle())
         .padding(.horizontal, 24)
     }
 
@@ -747,6 +778,17 @@ struct AskAIView: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
+                if !config.isConfigured {
+                    Button {
+                        showConfigAlert = true
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(AppTheme.accent(colorScheme))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("添加照片或资料")
+                } else {
                 Menu {
                     Button {
                         showCamera = true
@@ -773,9 +815,10 @@ struct AskAIView: View {
                         .font(.title2)
                         .foregroundStyle(config.isConfigured ? AppTheme.accent(colorScheme) : Color.secondary.opacity(0.4))
                 }
-                .disabled(!config.isConfigured)
+                }
 
                 TextField("输入你的问题…", text: $draftText, axis: .vertical)
+                    .focused($inputFocused)
                     .lineLimit(1...5)
                     .font(.system(size: 16))
                     .padding(.horizontal, 14)
@@ -785,7 +828,6 @@ struct AskAIView: View {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                     )
-                    .disabled(!config.isConfigured)
 
                 Button {
                     if isGenerating {
@@ -823,7 +865,7 @@ struct AskAIView: View {
     private func sendCurrentInput() {
         guard !isGenerating else { return }
         guard config.isConfigured else {
-            alertItem = AlertItem(text: "请先在设置中配置 AI 接口")
+            showConfigAlert = true
             return
         }
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -863,7 +905,7 @@ struct AskAIView: View {
     private func sendPreset(_ text: String) {
         guard !isGenerating else { return }
         guard config.isConfigured else {
-            alertItem = AlertItem(text: "请先在设置中配置 AI 接口")
+            showConfigAlert = true
             return
         }
         if useMaterialSearch {
@@ -888,7 +930,7 @@ struct AskAIView: View {
     private func beginStreaming(useCache: Bool) {
         guard !isGenerating else { return }
         guard config.isConfigured else {
-            alertItem = AlertItem(text: "请先在设置中配置 AI 接口")
+            showConfigAlert = true
             return
         }
         guard messages.last?.role == .user else { return }

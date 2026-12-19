@@ -663,6 +663,7 @@ struct MistakesView: View {
     @State private var reasonFilter: ErrorReason? = nil
     @State private var masteryFilter: MasteryStatus? = nil
     @State private var showEditor = false
+    @State private var showExamSplit = false
 
     var body: some View {
         NavigationStack {
@@ -718,6 +719,13 @@ struct MistakesView: View {
                     .accessibilityLabel("知识点与薄弱点")
 
                     Button {
+                        showExamSplit = true
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+                    .accessibilityLabel("试卷自动切题")
+
+                    Button {
                         showEditor = true
                     } label: {
                         Image(systemName: "plus.circle.fill")
@@ -725,6 +733,9 @@ struct MistakesView: View {
                     }
                     .accessibilityLabel("录入错题")
                 }
+            }
+            .sheet(isPresented: $showExamSplit) {
+                ExamSplitView()
             }
             .sheet(isPresented: $showEditor) {
                 MistakeEditorView(defaultSubject: defaultSubject) {
