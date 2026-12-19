@@ -312,9 +312,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("语音讲题声音（十款预设，温柔为主）") {
+                KokoroPackSettingsSections()
+
+                Section("系统声音（十款预设，温柔为主）") {
                     ForEach(SageVoice.presets) { preset in
                         VoicePresetRow(preset: preset, isSelected: voicePresetId == preset.id) {
+                            KokoroPack.deselect()
                             SageVoice.apply(preset)
                             voicePresetId = preset.id
                             voiceIdentifier = UserDefaults.standard.string(forKey: AISettingsKeys.voiceIdentifier) ?? ""
@@ -337,6 +340,7 @@ struct SettingsView: View {
                         ForEach(voices, id: \.identifier) { voice in
                             HStack(spacing: 10) {
                                 Button {
+                                    KokoroPack.deselect()
                                     voiceIdentifier = voice.identifier
                                     voicePresetId = ""
                                 } label: {

@@ -76,6 +76,10 @@ enum AISettingsKeys {
     static let voicePitch = "ai_voice_pitch"
     // 语音讲题声音预设 id（青年女声/温柔女声等十款，空=未选预设）
     static let voicePresetId = "ai_voice_preset_id"
+    // Kokoro 真人语音包：所选音色 sid（-1=用系统声音）、下载源、自填地址
+    static let kokoroVoiceSid = "ai_kokoro_voice_sid"
+    static let kokoroDownloadSource = "ai_kokoro_download_source"
+    static let kokoroCustomBaseURL = "ai_kokoro_custom_base_url"
     // API 层改进：自动模型路由开关、月预算（积分，0=不限）
     static let autoRouting = "ai_auto_routing_enabled"
     static let monthlyBudgetCredits = "ai_monthly_budget_credits"

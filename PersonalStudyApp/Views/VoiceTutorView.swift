@@ -66,6 +66,11 @@ final class VoiceTutorController: NSObject, ObservableObject {
     private var pendingOriginalTexts: [String] = []   // 已排队未开始念的原文
     private var currentOriginalText: String = ""
     private var activeUtterances: Set<ObjectIdentifier> = []
+    // 真人语音包朗读状态：每段合成完且排队样本全部播完才算念完
+    private var kokoroChunks: [Int: (synthDone: Bool, scheduled: Int, played: Int)] = [:]
+    private var kokoroChunkSeq = 0
+    private var kokoroFallbackNotified = false
+    private var kokoroFailedThisTurn = false
     private var chunksEnqueuedThisTurn = 0
     private var generationFinished = true
     private var spokenNormalizedAll: String = ""
@@ -141,6 +146,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         AIService.prewarm(config: voiceConfig(hasImage: imageData != nil))
         // VAD 模型后台预加载（解码校验+CoreML 编译），首轮打断不等待
         vadEngine.preload()
+        // 真人语音包模型后台预加载，首句不等加载
+        if KokoroPack.isActive { KokoroEngine.shared.preload() }
         // 题目图片提前在后台压缩，开场请求不卡在图片处理上
         if let imageData {
             Task.detached(priority: .userInitiated) { [weak self] in
@@ -167,6 +174,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         silenceTask?.cancel()
         firstTokenWatchdog?.cancel()
         synthesizer.stopSpeaking(at: .immediate)
+        KokoroSpeaker.shared.stop()
+        kokoroChunks.removeAll()
         stopRecognition()
         if audioEngine.isRunning { audioEngine.stop() }
         audioEngine.inputNode.removeTap(onBus: 0)
@@ -197,6 +206,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
     /// 聆听/静音中：清掉半句、重启识别会话、切聆听等用户说话（静音时保持静音态）。
     func interrupt(manual: Bool = true) {
         synthesizer.stopSpeaking(at: .immediate)
+        KokoroSpeaker.shared.stop()
+        kokoroChunks.removeAll()
         streamTask?.cancel()
         silenceTask?.cancel()
         firstTokenWatchdog?.cancel()
@@ -275,10 +286,12 @@ final class VoiceTutorController: NSObject, ObservableObject {
             Task { @MainActor in
                 if type == .began {
                     self.synthesizer.pauseSpeaking(at: .immediate)
+                    KokoroSpeaker.shared.pause()
                     self.stopRecognition()
                 } else if type == .ended {
                     self.configureAudioSession()
                     self.synthesizer.continueSpeaking()
+                    KokoroSpeaker.shared.resume()
                     if !self.isMuted, self.state == .listening { self.startRecognition() }
                 }
             }
@@ -329,6 +342,9 @@ final class VoiceTutorController: NSObject, ObservableObject {
         sentenceBuffer = ""
         pendingOriginalTexts.removeAll()
         activeUtterances.removeAll()
+        kokoroChunks.removeAll()
+        kokoroFallbackNotified = false
+        kokoroFailedThisTurn = false
         currentOriginalText = ""
         spokenNormalizedAll = ""
         chunksEnqueuedThisTurn = 0
@@ -672,11 +688,66 @@ final class VoiceTutorController: NSObject, ObservableObject {
         pendingOriginalTexts.append(cleaned)
         spokenNormalizedAll += normalized(cleaned)
         state = .speaking
+        if KokoroPack.isActive, !kokoroFailedThisTurn {
+            enqueueKokoroChunk(cleaned)
+            return
+        }
         let utterance = SageVoice.makeUtterance(Self.speakable(cleaned))
         utterance.preUtteranceDelay = 0
         utterance.postUtteranceDelay = 0
         activeUtterances.insert(ObjectIdentifier(utterance))
         synthesizer.speak(utterance)
+    }
+
+    /// 真人语音包朗读一段：合成样本分片排队连读，首片即出声；
+    /// 合成失败自动回退系统声音念这一段，并中文提示（每轮只提示一次）。
+    private func enqueueKokoroChunk(_ cleaned: String) {
+        kokoroChunkSeq += 1
+        let chunkId = kokoroChunkSeq
+        kokoroChunks[chunkId] = (synthDone: false, scheduled: 0, played: 0)
+        let rate = UserDefaults.standard.object(forKey: AISettingsKeys.voiceRate) as? Double ?? 0.48
+        let speed = Float(min(max(rate / 0.48, 0.7), 1.4))
+        var firstBuffer = true
+        KokoroSpeaker.shared.speak(
+            text: Self.speakable(cleaned),
+            sid: KokoroPack.selectedSid,
+            speed: speed,
+            onBufferScheduled: { [weak self] in
+                guard let self, self.kokoroChunks[chunkId] != nil else { return }
+                self.kokoroChunks[chunkId]?.scheduled += 1
+                if firstBuffer {
+                    firstBuffer = false
+                    if !self.pendingOriginalTexts.isEmpty {
+                        self.currentOriginalText = self.pendingOriginalTexts.removeFirst()
+                        self.currentSpokenText = self.currentOriginalText
+                    }
+                }
+            },
+            onBufferPlayed: { [weak self] in
+                guard let self, self.kokoroChunks[chunkId] != nil else { return }
+                self.kokoroChunks[chunkId]?.played += 1
+                self.maybeFinishSpeaking()
+            },
+            onSynthDone: { [weak self] success in
+                guard let self, self.kokoroChunks[chunkId] != nil else { return }
+                self.kokoroChunks[chunkId]?.synthDone = true
+                if (self.kokoroChunks[chunkId]?.scheduled ?? 0) == 0 {
+                    // 一个样本都没合成出来才整段回退，避免与已播部分重叠重复；
+                    // 本轮后续段落直接走系统声音，不再反复失败
+                    self.kokoroFailedThisTurn = true
+                    if !self.kokoroFallbackNotified {
+                        self.kokoroFallbackNotified = true
+                        self.errorText = "真人语音包这次没合成出来，已自动改用系统声音继续讲。"
+                    }
+                    let utterance = SageVoice.makeUtterance(Self.speakable(cleaned))
+                    utterance.preUtteranceDelay = 0
+                    utterance.postUtteranceDelay = 0
+                    self.activeUtterances.insert(ObjectIdentifier(utterance))
+                    self.synthesizer.speak(utterance)
+                }
+                self.maybeFinishSpeaking()
+            }
+        )
     }
 
     /// 通话中换声音：停掉当前朗读，把正在念和排队的段落用新声音重念一遍立刻生效。
@@ -685,6 +756,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !remaining.isEmpty, state == .speaking || state == .thinking else { return }
         synthesizer.stopSpeaking(at: .immediate)
+        KokoroSpeaker.shared.stop()
+        kokoroChunks.removeAll()
         activeUtterances.removeAll()
         pendingOriginalTexts.removeAll()
         currentOriginalText = ""
@@ -694,18 +767,21 @@ final class VoiceTutorController: NSObject, ObservableObject {
     /// 打开换声音面板时暂停朗读（试听不与讲解重叠），关掉后继续。
     func setVoicePickerPresented(_ presented: Bool) {
         if presented {
-            if synthesizer.isSpeaking {
+            if synthesizer.isSpeaking || KokoroSpeaker.shared.isPlaying {
                 pickerPausedSpeaking = true
                 synthesizer.pauseSpeaking(at: .immediate)
+                KokoroSpeaker.shared.pause()
             }
         } else if pickerPausedSpeaking {
             pickerPausedSpeaking = false
             synthesizer.continueSpeaking()
+            KokoroSpeaker.shared.resume()
         }
     }
 
     private func maybeFinishSpeaking() {
-        guard generationFinished, activeUtterances.isEmpty, pendingOriginalTexts.isEmpty else { return }
+        let kokoroDone = kokoroChunks.values.allSatisfy { $0.synthDone && $0.played >= $0.scheduled }
+        guard generationFinished, activeUtterances.isEmpty, pendingOriginalTexts.isEmpty, kokoroDone else { return }
         if state == .speaking || state == .thinking {
             state = isMuted ? .paused : .listening
             currentSpokenText = ""
@@ -1209,9 +1285,24 @@ struct VoicePickerSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                if KokoroPack.isInstalled {
+                    KokoroVoiceSections(configureSessionForPreview: false) { onChanged() }
+                    Section("系统声音（点选立刻生效）") {
+                        Text("选系统声音后真人包暂停使用；再点上面任意真人音色就切回来。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section("真人语音包") {
+                        Text("还没下载真人语音包。去设置页下载（\(KokoroPack.totalSizeText)）后，这里有 50 款精选真人音色可选。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Section("选一种声音（点选立刻生效）") {
                     ForEach(SageVoice.presets) { preset in
                         VoicePresetRow(preset: preset, isSelected: presetId == preset.id) {
+                            KokoroPack.deselect()
                             SageVoice.apply(preset)
                             presetId = preset.id
                             voiceIdentifier = UserDefaults.standard.string(forKey: AISettingsKeys.voiceIdentifier) ?? ""
@@ -1228,6 +1319,7 @@ struct VoicePickerSheet: View {
                     } else {
                         ForEach(voices, id: \.identifier) { voice in
                             Button {
+                                KokoroPack.deselect()
                                 voiceIdentifier = voice.identifier
                                 presetId = ""
                                 UserDefaults.standard.set("", forKey: AISettingsKeys.voicePresetId)
@@ -1267,7 +1359,10 @@ struct VoicePickerSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .onDisappear { SageVoice.stopPreview() }
+            .onDisappear {
+                SageVoice.stopPreview()
+                KokoroPreview.stop()
+            }
         }
         .presentationDetents([.medium, .large])
     }
