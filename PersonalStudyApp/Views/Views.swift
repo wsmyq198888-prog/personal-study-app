@@ -51,13 +51,42 @@ struct ContentView: View {
 struct LibraryView: View {
     @Query(sort: \StudyMaterial.createdAt, order: .reverse) private var materials: [StudyMaterial]
     @State private var selectedSubject: Subject? = nil
+    @State private var searchText = ""
+    @State private var showImport = false
+    @State private var importMode: ImportMode = .camera
+    @State private var editingMaterial: StudyMaterial? = nil
+    @State private var deletingMaterial: StudyMaterial? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.modelContext) private var modelContext
 
     private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
     private var filtered: [StudyMaterial] {
-        guard let s = selectedSubject else { return materials }
-        return materials.filter { $0.subject == s }
+        var result = materials
+        if let s = selectedSubject {
+            result = result.filter { $0.subject == s }
+        }
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !keyword.isEmpty {
+            result = result.filter { material in
+                if material.title.localizedCaseInsensitiveContains(keyword)
+                    || material.chapter.localizedCaseInsensitiveContains(keyword)
+                    || material.grade.localizedCaseInsensitiveContains(keyword)
+                    || material.subjectRaw.localizedCaseInsensitiveContains(keyword) {
+                    return true
+                }
+                return material.pages.contains { page in
+                    page.correctedText.localizedCaseInsensitiveContains(keyword)
+                        || page.ocrText.localizedCaseInsensitiveContains(keyword)
+                        || page.latexText.localizedCaseInsensitiveContains(keyword)
+                }
+            }
+        }
+        return result
+    }
+
+    private var isSearching: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -73,14 +102,42 @@ struct LibraryView: View {
                         }
                         sectionHeader
                         if filtered.isEmpty {
-                            EmptyStateView(icon: "books.vertical",
-                                           title: "还没有资料",
-                                           message: "拍照或导入教辅后，会按学科归档到这里。")
+                            if isSearching {
+                                EmptyStateView(icon: "magnifyingglass",
+                                               title: "没搜到相关资料",
+                                               message: "换个关键词试试，标题、章节和每页文字都能搜。")
+                                    .padding(.top, 24)
+                            } else {
+                                EmptyStateView(icon: "books.vertical",
+                                               title: "还没有资料",
+                                               message: "拍照或导入教辅后，会按学科归档到这里。",
+                                               actionTitle: "导入第一份资料") {
+                                    importMode = .camera
+                                    showImport = true
+                                }
                                 .padding(.top, 24)
+                            }
                         } else {
                             ForEach(Array(filtered.enumerated()), id: \.element.id) { i, m in
-                                recentRow(m)
-                                    .staggeredEntrance(index: min(i + 6, 12))
+                                NavigationLink {
+                                    MaterialDetailView(material: m)
+                                } label: {
+                                    recentRow(m)
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        editingMaterial = m
+                                    } label: {
+                                        Label("编辑资料", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        deletingMaterial = m
+                                    } label: {
+                                        Label("删除资料", systemImage: "trash")
+                                    }
+                                }
+                                .staggeredEntrance(index: min(i + 6, 12))
                             }
                         }
                     }
@@ -91,6 +148,58 @@ struct LibraryView: View {
             }
             .navigationTitle("资料库")
             .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, prompt: "搜索标题、章节或页文字")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            importMode = .camera
+                            showImport = true
+                        } label: {
+                            Label("拍照扫描", systemImage: "doc.viewfinder")
+                        }
+                        Button {
+                            importMode = .photos
+                            showImport = true
+                        } label: {
+                            Label("相册多选导入", systemImage: "photo.on.rectangle")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                    }
+                    .accessibilityLabel("新增资料")
+                }
+            }
+            .sheet(isPresented: $showImport) {
+                ImportMaterialView(initialMode: importMode)
+            }
+            .sheet(isPresented: Binding(
+                get: { editingMaterial != nil },
+                set: { if !$0 { editingMaterial = nil } }
+            )) {
+                if let material = editingMaterial {
+                    EditMaterialView(material: material)
+                }
+            }
+            .confirmationDialog(
+                "删除这份资料？",
+                isPresented: Binding(
+                    get: { deletingMaterial != nil },
+                    set: { if !$0 { deletingMaterial = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除", role: .destructive) {
+                    if let material = deletingMaterial {
+                        deleteMaterial(material, context: modelContext)
+                    }
+                    deletingMaterial = nil
+                }
+                Button("取消", role: .cancel) { deletingMaterial = nil }
+            } message: {
+                Text("页和图片一并删除")
+            }
         }
     }
 
@@ -151,7 +260,7 @@ struct LibraryView: View {
 
     private var sectionHeader: some View {
         HStack(spacing: 8) {
-            Text(selectedSubject.map { "\($0.rawValue)资料" } ?? "最近资料")
+            Text(isSearching ? "搜索结果" : (selectedSubject.map { "\($0.rawValue)资料" } ?? "最近资料"))
                 .font(.title3.weight(.semibold))
             Spacer(minLength: 0)
             if selectedSubject != nil {
@@ -172,7 +281,11 @@ struct LibraryView: View {
         let color = AppTheme.subjectColor(m.subject, colorScheme)
         return GlassCard(radius: 16, padding: 14, level: .thin, glow: color) {
             HStack(spacing: 12) {
-                SubjectIconContainer(subject: m.subject, size: 40)
+                if let first = m.pages.sorted(by: { $0.pageIndex < $1.pageIndex }).first {
+                    MaterialThumbnail(fileName: first.imageFileName, width: 40, height: 52)
+                } else {
+                    SubjectIconContainer(subject: m.subject, size: 40)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(m.title.isEmpty ? "未命名资料" : m.title)
                         .font(.headline)
@@ -192,6 +305,9 @@ struct LibraryView: View {
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
         }
     }
