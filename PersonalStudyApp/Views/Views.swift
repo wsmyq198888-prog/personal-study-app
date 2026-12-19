@@ -1032,15 +1032,17 @@ struct MistakesView: View {
     @State private var showSemanticSearch = false
 
     var body: some View {
+        AnyView(withChanges(withSheets(mistakesRoot)))
+    }
+
+    private var mistakesRoot: some View {
         NavigationStack {
             ZStack {
                 AuroraBackground()
-
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
-                        mistakeFilterSections
-
-                        mistakeListSection
+                        AnyView(mistakeFilterSections)
+                        AnyView(mistakeListSection)
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
@@ -1051,70 +1053,63 @@ struct MistakesView: View {
             .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "搜索题目、章节、标签、知识点")
             .toolbar { mistakesToolbar }
-            .sheet(isPresented: $showExamSplit) {
-                ExamSplitView()
-            }
-            .sheet(isPresented: $showExport) {
-                ExportCenterView(initialTab: .mistakes)
-                    .environmentObject(database)
-            }
-            .sheet(isPresented: $showSemanticSearch) {
-                SemanticSearchView()
-                    .environmentObject(database)
-            }
-            .sheet(isPresented: $showEditor) {
-                MistakeEditorView(defaultSubject: defaultSubject) {
-                    reload()
-                }
-            }
-            .sheet(isPresented: $showReclassify) {
-                ReclassifyPreviewView()
-                    .environmentObject(database)
-            }
-            .onAppear {
-                reload()
-            }
-            .onChange(of: database.dataVersion) { _, _ in
-                reload()
-            }
-            .onChange(of: filter) { _, _ in
-                reload()
-            }
-            .onChange(of: searchText) { _, _ in
-                reload()
-            }
-            .onChange(of: reasonFilter) { _, _ in
-                reload()
-            }
-            .onChange(of: masteryFilter) { _, _ in
-                reload()
-            }
-            .onChange(of: knowledgeFilter) { _, _ in reload() }
-            .onChange(of: typeFilter) { _, _ in reload() }
-            .onChange(of: difficultyFilter) { _, _ in reload() }
-            .onChange(of: sourceFilter) { _, _ in reload() }
-            .onChange(of: dateFilter) { _, _ in reload() }
-            .onChange(of: verifyFilter) { _, _ in reload() }
-            .onChange(of: showUnmatchedOnly) { _, _ in reload() }
-            .onChange(of: classifyFilter) { _, _ in reload() }
-            .onChange(of: variantFilter) { _, _ in reload() }
-            .onChange(of: errorPendingOnly) { _, _ in reload() }
-            .sensoryFeedback(.selection, trigger: filter)
         }
+    }
+
+    private func withSheets<V: View>(_ view: V) -> AnyView {
+        AnyView(
+            view
+                .sheet(isPresented: $showExamSplit) { ExamSplitView() }
+                .sheet(isPresented: $showExport) {
+                    ExportCenterView(initialTab: .mistakes).environmentObject(database)
+                }
+                .sheet(isPresented: $showSemanticSearch) {
+                    SemanticSearchView().environmentObject(database)
+                }
+                .sheet(isPresented: $showEditor) {
+                    MistakeEditorView(defaultSubject: defaultSubject) { reload() }
+                }
+                .sheet(isPresented: $showReclassify) {
+                    ReclassifyPreviewView().environmentObject(database)
+                }
+        )
+    }
+
+    private func withChanges<V: View>(_ view: V) -> AnyView {
+        AnyView(
+            view
+                .onAppear { reload() }
+                .onChange(of: database.dataVersion) { _, _ in reload() }
+                .onChange(of: filter) { _, _ in reload() }
+                .onChange(of: searchText) { _, _ in reload() }
+                .onChange(of: reasonFilter) { _, _ in reload() }
+                .onChange(of: masteryFilter) { _, _ in reload() }
+                .onChange(of: knowledgeFilter) { _, _ in reload() }
+                .onChange(of: typeFilter) { _, _ in reload() }
+                .onChange(of: difficultyFilter) { _, _ in reload() }
+                .onChange(of: sourceFilter) { _, _ in reload() }
+                .onChange(of: dateFilter) { _, _ in reload() }
+                .onChange(of: verifyFilter) { _, _ in reload() }
+                .onChange(of: showUnmatchedOnly) { _, _ in reload() }
+                .onChange(of: classifyFilter) { _, _ in reload() }
+                .onChange(of: variantFilter) { _, _ in reload() }
+                .onChange(of: errorPendingOnly) { _, _ in reload() }
+                .sensoryFeedback(.selection, trigger: filter)
+        )
     }
 
     @ViewBuilder
     private var mistakeFilterSections: some View {
-        filterChips
-        reasonChips
-        masteryChips
-        trustChips
-        classifyVariantChips
-        filterSummaryRow
-        typeDifficultyChips
-        sourceDateChips
+        AnyView(filterChips)
+        AnyView(reasonChips)
+        AnyView(masteryChips)
+        AnyView(trustChips)
+        AnyView(classifyVariantChips)
+        AnyView(filterSummaryRow)
+        AnyView(typeDifficultyChips)
+        AnyView(sourceDateChips)
         if !knowledgeOptions.isEmpty {
-            knowledgeChips
+            AnyView(knowledgeChips)
         }
     }
 
@@ -1130,14 +1125,14 @@ struct MistakesView: View {
             )
             .padding(.top, 32)
         } else {
-            ForEach(Array(mistakes.enumerated()), id: \.element.id) { index, mistake in
+            ForEach(Array(mistakes.enumerated()), id: \.element.id) { (index: Int, mistake: Mistake) in
                 NavigationLink {
                     MistakeDetailView(mistakeId: mistake.id, initialMistake: mistake)
                 } label: {
                     if index == 0 {
-                        heroMistakeCard(mistake)
+                        AnyView(heroMistakeCard(mistake))
                     } else {
-                        compactMistakeCard(mistake)
+                        AnyView(compactMistakeCard(mistake))
                     }
                 }
                 .buttonStyle(.plain)
@@ -1213,7 +1208,7 @@ struct MistakesView: View {
                     action: { setFilter(.all) }
                 )
 
-                ForEach(Array(Subject.allCases.enumerated()), id: \.offset) { _, subject in
+                ForEach(Subject.allCases, id: \.rawValue) { (subject: Subject) in
                     FilterChip(
                         title: subject.rawValue,
                         icon: AppTheme.subjectIcon(subject),
@@ -1252,7 +1247,7 @@ struct MistakesView: View {
                     isSelected: reasonFilter == nil,
                     action: { reasonFilter = nil }
                 )
-                ForEach(ErrorReason.allCases, id: \.rawValue) { reason in
+                ForEach(ErrorReason.allCases, id: \.rawValue) { (reason: ErrorReason) in
                     FilterChip(
                         title: reason.rawValue,
                         icon: "tag",
@@ -1275,7 +1270,7 @@ struct MistakesView: View {
                     isSelected: masteryFilter == nil,
                     action: { masteryFilter = nil }
                 )
-                ForEach(MasteryStatus.allCases, id: \.rawValue) { status in
+                ForEach(MasteryStatus.allCases, id: \.rawValue) { (status: MasteryStatus) in
                     FilterChip(
                         title: status.rawValue,
                         icon: status == .mastered ? "checkmark.seal" : "arrow.triangle.2.circlepath",
@@ -1294,7 +1289,7 @@ struct MistakesView: View {
                 FilterChip(title: "全部核验", icon: "seal", color: AppTheme.accent(colorScheme),
                            isSelected: verifyFilter == nil && !showUnmatchedOnly,
                            action: { verifyFilter = nil; showUnmatchedOnly = false })
-                ForEach(VerifyStatus.allCases, id: \.rawValue) { status in
+                ForEach(VerifyStatus.allCases, id: \.rawValue) { (status: VerifyStatus) in
                     FilterChip(title: status.rawValue, icon: "checkmark.seal", color: .orange,
                                isSelected: verifyFilter == status,
                                action: { verifyFilter = verifyFilter == status ? nil : status })
@@ -1315,7 +1310,7 @@ struct MistakesView: View {
                 FilterChip(title: "全部分类", icon: "folder", color: AppTheme.accent(colorScheme),
                            isSelected: classifyFilter == nil,
                            action: { classifyFilter = nil })
-                ForEach(["已归类", "未确定", "待归类"], id: \.self) { state in
+                ForEach(["已归类", "未确定", "待归类"] as [String], id: \.self) { (state: String) in
                     FilterChip(title: state, icon: "folder.badge.questionmark", color: .purple,
                                isSelected: classifyFilter == state,
                                action: { classifyFilter = classifyFilter == state ? nil : state })
@@ -1370,12 +1365,12 @@ struct MistakesView: View {
                 FilterChip(title: "全部题型", icon: "list.bullet", color: AppTheme.accent(colorScheme),
                            isSelected: typeFilter == nil,
                            action: { typeFilter = nil })
-                ForEach(QuestionTypeOptions.all, id: \.self) { type in
+                ForEach(QuestionTypeOptions.all, id: \.self) { (type: String) in
                     FilterChip(title: type, icon: "doc.text", color: AppTheme.accent(colorScheme),
                                isSelected: typeFilter == type,
                                action: { typeFilter = typeFilter == type ? nil : type })
                 }
-                ForEach(1...5, id: \.self) { value in
+                ForEach(Array(1...5), id: \.self) { (value: Int) in
                     FilterChip(title: "难度\(value)", icon: "star", color: .orange,
                                isSelected: difficultyFilter == value,
                                action: { difficultyFilter = difficultyFilter == value ? nil : value })
@@ -1390,12 +1385,12 @@ struct MistakesView: View {
     private var sourceDateChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(["全部来源", "资料/试卷", "手动录入", "变式题"], id: \.self) { source in
+                ForEach(["全部来源", "资料/试卷", "手动录入", "变式题"] as [String], id: \.self) { (source: String) in
                     FilterChip(title: source, icon: "tray.full", color: AppTheme.accent(colorScheme),
                                isSelected: source == "全部来源" ? sourceFilter == nil : sourceFilter == source,
                                action: { sourceFilter = source == "全部来源" ? nil : source })
                 }
-                ForEach(["全部日期", "今天", "近7天", "近30天"], id: \.self) { range in
+                ForEach(["全部日期", "今天", "近7天", "近30天"] as [String], id: \.self) { (range: String) in
                     FilterChip(title: range, icon: "calendar", color: AppTheme.accent(colorScheme),
                                isSelected: range == "全部日期" ? dateFilter == nil : dateFilter == range,
                                action: { dateFilter = range == "全部日期" ? nil : range })
@@ -1410,7 +1405,7 @@ struct MistakesView: View {
                 FilterChip(title: "全部知识点", icon: "target", color: AppTheme.accent(colorScheme),
                            isSelected: knowledgeFilter == nil,
                            action: { knowledgeFilter = nil })
-                ForEach(knowledgeOptions, id: \.self) { point in
+                ForEach(knowledgeOptions, id: \.self) { (point: String) in
                     FilterChip(title: point, icon: "target", color: .green,
                                isSelected: knowledgeFilter == point,
                                action: { knowledgeFilter = knowledgeFilter == point ? nil : point })
