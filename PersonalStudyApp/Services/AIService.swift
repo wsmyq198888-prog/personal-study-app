@@ -98,11 +98,52 @@ private final class AISendableBox<T>: @unchecked Sendable {
     }
 }
 
+/// 常用模型预设。价格为 B.AI 官方定价表参考价（2026-12-19 实查，
+/// docs.b.ai/llmservice/pricing-and-usage），单位：美元 / 每百万 token，
+/// 1 美元 = 100 万 credits。价格变动时改这里即可。
+struct AIModelPreset: Identifiable {
+    let name: String
+    let inputPrice: Double
+    let outputPrice: Double
+    var note: String? = nil
+
+    var id: String { name }
+
+    var priceLabel: String {
+        var label = String(format: "输入 $%.2f · 输出 $%.2f /百万token", inputPrice, outputPrice)
+        if let note {
+            label += "（\(note)）"
+        }
+        return label
+    }
+}
+
 enum AIService {
     static let promptVersion = "v1"
     static let defaultBaseURL = "https://api.b.ai/v1"
-    static let mainModelPresets = ["gemini-3.5-flash", "claude-sonnet-4.6", "claude-haiku-4.5", "deepseek-v4-pro"]
-    static let lightModelPresets = ["claude-haiku-4.5", "deepseek-v4-pro"]
+
+    static let mainModelPresets: [AIModelPreset] = [
+        AIModelPreset(name: "gemini-3.5-flash", inputPrice: 1.50, outputPrice: 9.00),
+        AIModelPreset(name: "claude-sonnet-4.6", inputPrice: 3.00, outputPrice: 15.00),
+        AIModelPreset(name: "claude-haiku-4.5", inputPrice: 1.00, outputPrice: 5.00),
+        AIModelPreset(name: "claude-haiku-5.5", inputPrice: 0.10, outputPrice: 0.50, note: "提示词超10万token时 0.50/2.50"),
+        AIModelPreset(name: "deepseek-v4-pro", inputPrice: 0.66, outputPrice: 1.98, note: "闲时价，忙时 1.32/3.96"),
+        AIModelPreset(name: "gpt-5.5", inputPrice: 5.00, outputPrice: 30.00),
+        AIModelPreset(name: "gpt-5.6-sol", inputPrice: 4.00, outputPrice: 20.00),
+        AIModelPreset(name: "gpt-5.4", inputPrice: 2.50, outputPrice: 15.00),
+        AIModelPreset(name: "gpt-5.4-mini", inputPrice: 0.75, outputPrice: 4.50),
+        AIModelPreset(name: "gpt-5.4-nano", inputPrice: 0.20, outputPrice: 1.25),
+        AIModelPreset(name: "gpt-6-luna", inputPrice: 0.10, outputPrice: 0.50),
+    ]
+
+    static let lightModelPresets: [AIModelPreset] = [
+        AIModelPreset(name: "claude-haiku-5.5", inputPrice: 0.10, outputPrice: 0.50, note: "提示词超10万token时 0.50/2.50"),
+        AIModelPreset(name: "gpt-6-luna", inputPrice: 0.10, outputPrice: 0.50),
+        AIModelPreset(name: "gpt-5.4-nano", inputPrice: 0.20, outputPrice: 1.25),
+        AIModelPreset(name: "claude-haiku-4.5", inputPrice: 1.00, outputPrice: 5.00),
+        AIModelPreset(name: "gemini-3.5-flash", inputPrice: 1.50, outputPrice: 9.00),
+        AIModelPreset(name: "deepseek-v4-pro", inputPrice: 0.66, outputPrice: 1.98, note: "闲时价，忙时 1.32/3.96"),
+    ]
 
     static func systemPrompt(mode: AIMode, subject: Subject?, materialTitle: String?, materialContext: String?) -> String {
         var lines: [String] = []

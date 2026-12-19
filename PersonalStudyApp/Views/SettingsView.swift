@@ -135,12 +135,21 @@ struct SettingsView: View {
                     }
 
                     Menu {
-                        ForEach(AIService.mainModelPresets, id: \.self) { preset in
-                            Button(preset) { modelName = preset }
+                        ForEach(AIService.mainModelPresets) { preset in
+                            Button {
+                                modelName = preset.name
+                            } label: {
+                                Text(preset.name)
+                                Text(preset.priceLabel)
+                            }
                         }
                     } label: {
                         Label("常用主模型", systemImage: "list.bullet")
                     }
+
+                    Text("价格为 B.AI 官方参考价（2026-12-19），单位美元/每百万 token，实际以账单为准。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
                     Toggle("流式输出（逐字显示）", isOn: $streamingEnabled)
 
@@ -194,8 +203,13 @@ struct SettingsView: View {
                     }
 
                     Menu {
-                        ForEach(AIService.lightModelPresets, id: \.self) { preset in
-                            Button(preset) { lightModelName = preset }
+                        ForEach(AIService.lightModelPresets) { preset in
+                            Button {
+                                lightModelName = preset.name
+                            } label: {
+                                Text(preset.name)
+                                Text(preset.priceLabel)
+                            }
                         }
                     } label: {
                         Label("常用轻量模型", systemImage: "list.bullet")

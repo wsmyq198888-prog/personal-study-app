@@ -951,7 +951,7 @@ private func kcEncodePoints(_ points: [String]) -> String {
 }
 
 private func kcUpdatedLabel(_ date: Date) -> String {
-    "更新于 " + date.formatted(.relative(presentation: .named, unitsStyle: .short)
+    "更新于 " + date.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)
         .locale(Locale(identifier: "zh_CN")))
 }
 
