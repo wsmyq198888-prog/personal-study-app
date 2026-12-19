@@ -18,19 +18,14 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: PersonalStudyApp
-    preBuildScripts:
-      - name: Generate App Icon
-        script: |
-          mkdir -p "$SRCROOT/PersonalStudyApp/Assets.xcassets/AppIcon.appiconset"
-          /usr/bin/base64 -D -i "$SRCROOT/tools/icon-1024.png.b64" -o "$SRCROOT/PersonalStudyApp/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
     dependencies:
       - package: SwiftMath
       - package: GRDB
     info:
       path: PersonalStudyApp/Info.plist
       properties:
-        CFBundleDisplayName: 学习
-        CFBundleShortVersionString: "1.0.2"
+        CFBundleDisplayName: Sage
+        CFBundleShortVersionString: "1.0.3"
         CFBundleVersion: "1"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
@@ -54,12 +49,11 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.qixi.personalstudyapp
-        MARKETING_VERSION: "1.0.2"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+        MARKETING_VERSION: "1.0.3"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: "NO"
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""
+

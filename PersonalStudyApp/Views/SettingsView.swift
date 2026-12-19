@@ -326,7 +326,7 @@ struct SettingsView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("复习提醒需要通知权限。请在系统设置里允许「学习」发送通知，再回来打开提醒。")
+            Text("复习提醒需要通知权限。请在系统设置里允许「Sage」发送通知，再回来打开提醒。")
         }
     }
 

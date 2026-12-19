@@ -36,9 +36,9 @@ enum ReminderService {
         let content = UNMutableNotificationContent()
         content.title = "今日复习"
         if dueCount > 0 {
-            content.body = "有 \(dueCount) 道错题到期，打开学习 APP 开始今日复习。"
+            content.body = "有 \(dueCount) 道错题到期，打开 Sage 开始今日复习。"
         } else {
-            content.body = "打开学习 APP，看看今天有没有到期错题。"
+            content.body = "打开 Sage，看看今天有没有到期错题。"
         }
         content.sound = .default
 
