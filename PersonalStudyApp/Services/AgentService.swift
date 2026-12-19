@@ -58,6 +58,7 @@ enum AgentError: LocalizedError {
     case missingMistake
     case noText
     case parseFailed
+    case custom(String)
 
     var errorDescription: String? {
         switch self {
@@ -66,6 +67,7 @@ enum AgentError: LocalizedError {
         case .missingMistake: return "没找到这道错题，可能已经被删了"
         case .noText: return "这份资料还没识别出文字，先识别或手动补充一下再整理"
         case .parseFailed: return "AI 返回的内容我没读懂，稍后可以再试一次"
+        case .custom(let msg): return msg
         }
     }
 }
