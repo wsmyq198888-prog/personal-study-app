@@ -141,6 +141,7 @@ enum AgentActionService {
             config: config,
             messages: messages,
             purpose: "agent-action-plan",
+            contextId: "agent-action-plan",
             useCache: false,
             database: database,
             maxTokens: 1500,
@@ -283,13 +284,13 @@ enum AgentActionService {
     @MainActor
     private static func executeOrganize(database: AppDatabase, action: AgentPlannedAction) -> String {
         let subject = resolveSubject(action.subject)
-        let ids: [String] = database.agentRead { db in
+        let ids: [String] = (try? database.agentRead { db in
             try String.fetchAll(
                 db,
-                sql: "SELECT id FROM mistake WHERE subjectRaw = ? AND agentAnalyzedAt IS NULL LIMIT 5",
+                sql: "SELECT id FROM mistakes WHERE subjectRaw = ? AND agentAnalyzedAt IS NULL LIMIT 5",
                 arguments: [subject.rawValue]
             )
-        } ?? []
+        }) ?? []
 
         guard !ids.isEmpty else {
             return "\(subject.rawValue)暂时没有待整理的错题。"
@@ -315,28 +316,28 @@ enum AgentActionService {
         let count = min(50, max(1, action.count > 0 ? action.count : 10))
         let today = Calendar.current.startOfDay(for: Date())
 
-        let mistakes: [Mistake] = database.agentRead { db in
+        let mistakes: [Mistake] = (try? database.agentRead { db in
             try Mistake
                 .filter(Column("subjectRaw") == subject.rawValue)
-                .filter(Column("masteryRaw") != "mastered")
+                .filter(Column("masteryRaw") != MasteryStatus.mastered.rawValue)
                 .order(Column("nextReviewDate").asc)
                 .limit(count)
                 .fetchAll(db)
-        } ?? []
+        }) ?? []
 
         guard !mistakes.isEmpty else {
             return "\(subject.rawValue)没有待练的错题。"
         }
 
         var restore: [[String: Any]] = []
-        _ = database.agentWrite { db in
+        _ = try? database.agentWrite { db in
             for m in mistakes {
                 restore.append([
                     "id": m.id,
                     "date": m.nextReviewDate.timeIntervalSince1970
                 ])
                 try db.execute(
-                    sql: "UPDATE mistake SET nextReviewDate = ? WHERE id = ?",
+                    sql: "UPDATE mistakes SET nextReviewDate = ? WHERE id = ?",
                     arguments: [today, m.id]
                 )
             }
@@ -424,12 +425,12 @@ enum AgentActionService {
     // MARK: - Undo
 
     static func undoLast(database: AppDatabase) -> String {
-        let row: Row? = database.agentRead { db in
+        let row: Row? = (try? database.agentRead { db in
             try Row.fetchOne(
                 db,
                 sql: "SELECT * FROM agent_actions WHERE undoneAt IS NULL ORDER BY createdAt DESC LIMIT 1"
             )
-        } ?? nil
+        }) ?? nil
 
         guard let row,
               let id: String = row["id"],
@@ -439,7 +440,7 @@ enum AgentActionService {
         }
 
         let result = performUndo(database: database, kind: kind, undoJSON: undoJSON)
-        _ = database.agentWrite { db in
+        _ = try? database.agentWrite { db in
             try db.execute(
                 sql: "UPDATE agent_actions SET undoneAt = ? WHERE id = ?",
                 arguments: [Date(), id]
@@ -470,10 +471,10 @@ enum AgentActionService {
         guard let ids = dict["mistakeIds"] as? [String], !ids.isEmpty else {
             return "没有可撤销的错题。"
         }
-        _ = database.agentWrite { db in
+        _ = try? database.agentWrite { db in
             for id in ids {
                 try db.execute(
-                    sql: "UPDATE mistake SET agentAnalyzedAt = NULL WHERE id = ?",
+                    sql: "UPDATE mistakes SET agentAnalyzedAt = NULL WHERE id = ?",
                     arguments: [id]
                 )
             }
@@ -486,7 +487,7 @@ enum AgentActionService {
         guard let list = dict["restore"] as? [[String: Any]], !list.isEmpty else {
             return "没有可撤销的练习安排。"
         }
-        _ = database.agentWrite { db in
+        _ = try? database.agentWrite { db in
             for item in list {
                 guard let id = item["id"] as? String else { continue }
                 let ts: Double
@@ -499,7 +500,7 @@ enum AgentActionService {
                 }
                 let date = Date(timeIntervalSince1970: ts)
                 try db.execute(
-                    sql: "UPDATE mistake SET nextReviewDate = ? WHERE id = ?",
+                    sql: "UPDATE mistakes SET nextReviewDate = ? WHERE id = ?",
                     arguments: [date, id]
                 )
             }
@@ -512,8 +513,8 @@ enum AgentActionService {
         guard let cardId = dict["cardId"] as? String else {
             return "没有可撤销的卡片。"
         }
-        _ = database.agentWrite { db in
-            try db.execute(sql: "DELETE FROM knowledge_card WHERE id = ?", arguments: [cardId])
+        _ = try? database.agentWrite { db in
+            try db.execute(sql: "DELETE FROM knowledge_cards WHERE id = ?", arguments: [cardId])
         }
         return "已删除刚创建的知识卡片。"
     }
@@ -523,8 +524,8 @@ enum AgentActionService {
         guard let planId = dict["examPlanId"] as? String else {
             return "没有可撤销的考试计划。"
         }
-        _ = database.agentWrite { db in
-            try db.execute(sql: "DELETE FROM exam_plan WHERE id = ?", arguments: [planId])
+        _ = try? database.agentWrite { db in
+            try db.execute(sql: "DELETE FROM exam_plans WHERE id = ?", arguments: [planId])
         }
         return "已删除刚创建的考试计划。"
     }
@@ -554,7 +555,7 @@ enum AgentActionService {
     }
 
     private static func logAction(database: AppDatabase, kind: String, detail: String, undoJSON: String) {
-        _ = database.agentWrite { db in
+        _ = try? database.agentWrite { db in
             try db.execute(
                 sql: "INSERT INTO agent_actions (id, kind, detail, undoJSON, createdAt, undoneAt) VALUES (?, ?, ?, ?, ?, NULL)",
                 arguments: [UUID().uuidString, kind, detail, undoJSON, Date()]
