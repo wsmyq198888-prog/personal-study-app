@@ -15,6 +15,7 @@ struct SettingsView: View {
     @AppStorage(AISettingsKeys.voiceRate) private var voiceRate = 0.48
     @AppStorage(AISettingsKeys.voiceIdentifier) private var voiceIdentifier = ""
     @AppStorage(AISettingsKeys.voicePitch) private var voicePitch = 1.0
+    @AppStorage(AISettingsKeys.voicePresetId) private var voicePresetId = ""
     @State private var previewSynthesizer = AVSpeechSynthesizer()
     @AppStorage(ReviewSettingsKeys.dailyLimit) private var dailyLimit = 10
     @AppStorage(ReviewSettingsKeys.reminderEnabled) private var reminderEnabled = false
@@ -259,14 +260,29 @@ struct SettingsView: View {
                             Text(voicePitch < 0.95 ? "低沉" : (voicePitch > 1.05 ? "明亮" : "适中"))
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $voicePitch, in: 0.8...1.2, step: 0.01)
+                        Slider(value: $voicePitch, in: 0.6...1.3, step: 0.01)
                     }
                     Text("语音讲题默认用快速模型保证反应，带图的第一轮用主模型看图。讲几步会停下来问你懂了没有，你随时开口或点「打断」就能打断。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("语音讲题声音") {
+                Section("语音讲题声音（十款预设，温柔为主）") {
+                    ForEach(SageVoice.presets) { preset in
+                        VoicePresetRow(preset: preset, isSelected: voicePresetId == preset.id) {
+                            SageVoice.apply(preset)
+                            voicePresetId = preset.id
+                            voiceIdentifier = UserDefaults.standard.string(forKey: AISettingsKeys.voiceIdentifier) ?? ""
+                            voicePitch = preset.pitch
+                            voiceRate = preset.rate
+                        }
+                    }
+                    Text("十款预设是手机已装中文声音加上音调、语速调出来的，每款标注了所用系统声音；下载高级声音后十款都会更好听。通话界面上方也能随时换声音。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("手机里的全部中文声音") {
                     let voices = SageVoice.chineseVoices
                     if voices.isEmpty {
                         Text("手机里还没有中文声音。按下面引导下载高级声音后回来选。")
@@ -277,6 +293,7 @@ struct SettingsView: View {
                             HStack(spacing: 10) {
                                 Button {
                                     voiceIdentifier = voice.identifier
+                                    voicePresetId = ""
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: isCurrentVoice(voice) ? "checkmark.circle.fill" : "circle")
@@ -308,7 +325,7 @@ struct SettingsView: View {
                             }
                         }
                         if !voiceIdentifier.isEmpty {
-                            Button("恢复自动（最好的高级中文声）") { voiceIdentifier = "" }
+                            Button("恢复自动（最好的高级中文声）") { voiceIdentifier = ""; voicePresetId = "" }
                         }
                     }
                     Text("想要更好听的声音：iPhone 设置 → 辅助功能 → 朗读内容 → 声音 → 中文，下载高级声音后回来这里选。高级声音明显比默认声音自然。")

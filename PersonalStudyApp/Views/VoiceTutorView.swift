@@ -46,10 +46,15 @@ final class VoiceTutorController: NSObject, ObservableObject {
     private var streamTask: Task<Void, Never>?
     private var silenceTask: Task<Void, Never>?
     private var sentenceBuffer: String = ""
-    private var spokenQueue: [String] = []
-    private var isSpeakingSentence = false
+    // 流畅度优先：整段攒够再朗读，片段直接排进合成器内部队列无缝衔接，
+    // 不再一句一停等 didFinish 才发下一句（那是卡顿主因）。
+    private var pendingOriginalTexts: [String] = []   // 已排队未开始念的原文
+    private var currentOriginalText: String = ""
+    private var activeUtterances: Set<ObjectIdentifier> = []
+    private var chunksEnqueuedThisTurn = 0
     private var generationFinished = true
-    private var lastSpokenNormalized: String = ""
+    private var spokenNormalizedAll: String = ""
+    private var pickerPausedSpeaking = false
     private var started = false
     private var interruptionObserver: NSObjectProtocol?
 
@@ -120,9 +125,11 @@ final class VoiceTutorController: NSObject, ObservableObject {
         synthesizer.stopSpeaking(at: .immediate)
         streamTask?.cancel()
         silenceTask?.cancel()
-        spokenQueue.removeAll()
+        pendingOriginalTexts.removeAll()
+        activeUtterances.removeAll()
+        currentOriginalText = ""
         sentenceBuffer = ""
-        isSpeakingSentence = false
+        spokenNormalizedAll = ""
         generationFinished = true
         currentSpokenText = ""
         if manual { partialText = "" }
@@ -175,6 +182,8 @@ final class VoiceTutorController: NSObject, ObservableObject {
         let session = AVAudioSession.sharedInstance()
         // playAndRecord + voiceChat：系统回声消除，降低朗读被自己识别的概率
         try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+        // 较大的 IO 缓冲换取朗读连续性，避免小缓冲下的一卡一卡
+        try? session.setPreferredIOBufferDuration(0.02)
         try? session.setActive(true, options: .notifyOthersOnDeactivation)
     }
 
@@ -242,7 +251,11 @@ final class VoiceTutorController: NSObject, ObservableObject {
         state = .thinking
         generationFinished = false
         sentenceBuffer = ""
-        spokenQueue.removeAll()
+        pendingOriginalTexts.removeAll()
+        activeUtterances.removeAll()
+        currentOriginalText = ""
+        spokenNormalizedAll = ""
+        chunksEnqueuedThisTurn = 0
 
         var messages: [AIChatMessage] = [
             AIChatMessage(role: .system, text: AIService.voiceSystemPrompt(subject: subject))
@@ -327,16 +340,26 @@ final class VoiceTutorController: NSObject, ObservableObject {
             return
         }
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        // 大缓冲减少回调次数；电平计算抽样 + 节流到约 8fps，
+        // 不让识别回调挤占主线程导致朗读/界面卡顿
+        var lastLevelUpdate = Date.distantPast
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             request.append(buffer)
-            // 音量电平驱动光球动画
+            let now = Date()
+            guard now.timeIntervalSince(lastLevelUpdate) > 0.12 else { return }
+            lastLevelUpdate = now
             if let channel = buffer.floatChannelData?[0] {
                 let frames = Int(buffer.frameLength)
                 var sum: Float = 0
-                for i in 0..<frames { sum += channel[i] * channel[i] }
-                let rms = frames > 0 ? sqrt(sum / Float(frames)) : 0
+                var count = 0
+                var i = 0
+                while i < frames { sum += channel[i] * channel[i]; count += 1; i += 8 }
+                let rms = count > 0 ? sqrt(sum / Float(count)) : 0
                 let level = CGFloat(min(1, rms * 8))
-                DispatchQueue.main.async { self?.audioLevel = level }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, abs(self.audioLevel - level) > 0.03 else { return }
+                    self.audioLevel = level
+                }
             }
         }
         audioEngine.prepare()
@@ -389,7 +412,7 @@ final class VoiceTutorController: NSObject, ObservableObject {
         if state == .speaking || state == .thinking {
             // 回声过滤：识别到的若是 AI 正在念的内容，忽略
             let heard = normalized(trimmed)
-            if !isStop, heard.count >= 2, lastSpokenNormalized.contains(heard) {
+            if !isStop, heard.count >= 2, spokenNormalizedAll.contains(heard) {
                 return
             }
             if isStop || heard.count >= 3 {
@@ -429,38 +452,81 @@ final class VoiceTutorController: NSObject, ObservableObject {
 
     // MARK: 按句朗读
 
+    /// 流畅度第一：攒够完整意群再发声。首段短一点保证开口快，
+    /// 后续段落合并多句（约 36 字以上）整段排进合成器队列，
+    /// 段与段之间由系统无缝衔接，不再一句一卡。
     private func enqueueSentences(from delta: String, flush: Bool) {
         sentenceBuffer += delta
         let terminators: Set<Character> = ["。", "！", "？", "；", "\n"]
-        while let idx = sentenceBuffer.firstIndex(where: { terminators.contains($0) }) {
-            let sentence = String(sentenceBuffer[...idx])
-            sentenceBuffer = String(sentenceBuffer[sentenceBuffer.index(after: idx)...])
-            let cleaned = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-            if cleaned.count >= 2 { spokenQueue.append(cleaned) }
+        while true {
+            let minLength = chunksEnqueuedThisTurn == 0 ? 14 : 36
+            if let lastTerm = sentenceBuffer.lastIndex(where: { terminators.contains($0) }) {
+                let head = String(sentenceBuffer[...lastTerm])
+                if head.count >= minLength || flush {
+                    sentenceBuffer = String(sentenceBuffer[sentenceBuffer.index(after: lastTerm)...])
+                    enqueueChunk(head)
+                    continue
+                }
+            }
+            if sentenceBuffer.count >= 90 {
+                // 长时间没有句末标点：在最后一个逗号/顿号处切，避免干等
+                let cut = sentenceBuffer.lastIndex(where: { "，、：".contains($0) }) ?? sentenceBuffer.index(sentenceBuffer.startIndex, offsetBy: 60)
+                let head = String(sentenceBuffer[...cut])
+                sentenceBuffer = String(sentenceBuffer[sentenceBuffer.index(after: cut)...])
+                enqueueChunk(head)
+                continue
+            }
+            break
         }
         if flush {
             let rest = sentenceBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rest.isEmpty { spokenQueue.append(rest) }
+            if !rest.isEmpty { enqueueChunk(rest) }
             sentenceBuffer = ""
         }
-        speakNextIfNeeded()
+        maybeFinishSpeaking()
     }
 
-    private func speakNextIfNeeded() {
-        guard !isSpeakingSentence, let next = spokenQueue.first else {
-            maybeFinishSpeaking()
-            return
-        }
-        spokenQueue.removeFirst()
-        isSpeakingSentence = true
+    private func enqueueChunk(_ text: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= 2 else { return }
+        chunksEnqueuedThisTurn += 1
+        pendingOriginalTexts.append(cleaned)
+        spokenNormalizedAll += normalized(cleaned)
         state = .speaking
-        currentSpokenText = next
-        lastSpokenNormalized = normalized(next)
-        synthesizer.speak(SageVoice.makeUtterance(Self.speakable(next)))
+        let utterance = SageVoice.makeUtterance(Self.speakable(cleaned))
+        utterance.preUtteranceDelay = 0
+        utterance.postUtteranceDelay = 0
+        activeUtterances.insert(ObjectIdentifier(utterance))
+        synthesizer.speak(utterance)
+    }
+
+    /// 通话中换声音：停掉当前朗读，把正在念和排队的段落用新声音重念一遍立刻生效。
+    func applyVoiceChange() {
+        let remaining = ([currentOriginalText] + pendingOriginalTexts)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !remaining.isEmpty, state == .speaking || state == .thinking else { return }
+        synthesizer.stopSpeaking(at: .immediate)
+        activeUtterances.removeAll()
+        pendingOriginalTexts.removeAll()
+        currentOriginalText = ""
+        for text in remaining { enqueueChunk(text) }
+    }
+
+    /// 打开换声音面板时暂停朗读（试听不与讲解重叠），关掉后继续。
+    func setVoicePickerPresented(_ presented: Bool) {
+        if presented {
+            if synthesizer.isSpeaking {
+                pickerPausedSpeaking = true
+                synthesizer.pauseSpeaking(at: .immediate)
+            }
+        } else if pickerPausedSpeaking {
+            pickerPausedSpeaking = false
+            synthesizer.continueSpeaking()
+        }
     }
 
     private func maybeFinishSpeaking() {
-        guard generationFinished, !isSpeakingSentence, spokenQueue.isEmpty else { return }
+        guard generationFinished, activeUtterances.isEmpty, pendingOriginalTexts.isEmpty else { return }
         if state == .speaking || state == .thinking {
             state = isMuted ? .paused : .listening
             currentSpokenText = ""
@@ -533,16 +599,25 @@ final class VoiceTutorController: NSObject, ObservableObject {
 }
 
 extension VoiceTutorController: AVSpeechSynthesizerDelegate {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if !self.pendingOriginalTexts.isEmpty {
+                self.currentOriginalText = self.pendingOriginalTexts.removeFirst()
+                self.currentSpokenText = self.currentOriginalText
+            }
+        }
+    }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeakingSentence = false
-            self.speakNextIfNeeded()
+            self.activeUtterances.remove(ObjectIdentifier(utterance))
+            self.maybeFinishSpeaking()
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeakingSentence = false
+            self.activeUtterances.remove(ObjectIdentifier(utterance))
         }
     }
 }
@@ -554,6 +629,7 @@ struct VoiceTutorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var controller: VoiceTutorController
     @State private var showSaveMenu = false
+    @State private var showVoicePicker = false
 
     init(questionText: String, imageData: Data?, subject: Subject?, sourceMistakeId: String?, database: AppDatabase) {
         _controller = StateObject(wrappedValue: VoiceTutorController(
@@ -625,6 +701,12 @@ struct VoiceTutorView: View {
         }
         .onAppear { controller.start() }
         .onDisappear { controller.endCall() }
+        .sheet(isPresented: $showVoicePicker, onDismiss: { controller.setVoicePickerPresented(false) }) {
+            VoicePickerSheet { controller.applyVoiceChange() }
+        }
+        .onChange(of: showVoicePicker) { _, shown in
+            if shown { controller.setVoicePickerPresented(true) }
+        }
         .confirmationDialog("保存通话记录", isPresented: $showSaveMenu, titleVisibility: .visible) {
             Button("存为错题") { controller.saveAsMistake() }
             Button("存为知识卡") { controller.saveAsCard() }
@@ -643,6 +725,15 @@ struct VoiceTutorView: View {
             }
             Spacer()
             Button {
+                showVoicePicker = true
+            } label: {
+                Label("换声音", systemImage: "waveform")
+                    .font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(accent.opacity(0.15)))
+            }
+            Button {
                 showSaveMenu = true
             } label: {
                 Image(systemName: "square.and.arrow.down")
@@ -654,7 +745,7 @@ struct VoiceTutorView: View {
     }
 
     private var orb: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let breathe: CGFloat = controller.state == .thinking
                 ? 1 + 0.08 * CGFloat(sin(t * 4))
@@ -666,7 +757,6 @@ struct VoiceTutorView: View {
                     .fill(accent.opacity(0.18))
                     .frame(width: 230, height: 230)
                     .scaleEffect(breathe + levelBoost + speakBoost)
-                    .blur(radius: 18)
                 Circle()
                     .fill(
                         RadialGradient(
@@ -796,5 +886,194 @@ enum SageVoice {
         let pitch = UserDefaults.standard.object(forKey: AISettingsKeys.voicePitch) as? Double ?? 1.0
         utterance.pitchMultiplier = Float(min(max(pitch, 0.5), 2.0))
         return utterance
+    }
+}
+
+// MARK: - 十款声音预设（温柔类型为主）
+// 每款 = 手机已装中文系统声音里最接近的一个 + 音调/语速组合。
+// 手机声音种类不够时靠参数拉开差异，界面如实标注所用系统声音。
+
+struct SageVoicePreset: Identifiable {
+    let id: String
+    let name: String
+    let detail: String
+    let female: Bool
+    let pitch: Double
+    let rate: Double
+}
+
+extension SageVoice {
+    static let presets: [SageVoicePreset] = [
+        SageVoicePreset(id: "young_female", name: "青年女声", detail: "清新自然，像年轻老师", female: true, pitch: 1.12, rate: 0.50),
+        SageVoicePreset(id: "young_male", name: "青年男声", detail: "清爽有朝气", female: false, pitch: 0.98, rate: 0.50),
+        SageVoicePreset(id: "mature_female", name: "成熟女声", detail: "稳重温和", female: true, pitch: 0.92, rate: 0.47),
+        SageVoicePreset(id: "mature_male", name: "成熟男声", detail: "沉稳可靠", female: false, pitch: 0.84, rate: 0.46),
+        SageVoicePreset(id: "gentle_female", name: "温柔女声", detail: "柔和亲切，慢慢讲", female: true, pitch: 1.05, rate: 0.44),
+        SageVoicePreset(id: "soft_female", name: "轻柔女声", detail: "轻声细语，不急不躁", female: true, pitch: 1.10, rate: 0.42),
+        SageVoicePreset(id: "warm_female", name: "温暖女声", detail: "暖暖的，像姐姐陪读", female: true, pitch: 1.00, rate: 0.45),
+        SageVoicePreset(id: "gentle_male", name: "柔和男声", detail: "温和耐心", female: false, pitch: 0.92, rate: 0.44),
+        SageVoicePreset(id: "warm_male", name: "温暖男声", detail: "亲切舒缓", female: false, pitch: 0.88, rate: 0.43),
+        SageVoicePreset(id: "magnetic_male", name: "磁性男声", detail: "低沉有磁性", female: false, pitch: 0.74, rate: 0.45),
+    ]
+
+    /// 为预设挑最接近的已装中文声音：性别匹配优先、高级优先、普通话优先；
+    /// 同性别有多个声音时轮流取用，让十款尽量用上不同真音色。
+    static func resolvedVoice(for preset: SageVoicePreset) -> AVSpeechSynthesisVoice? {
+        let voices = chineseVoices
+        guard !voices.isEmpty else { return AVSpeechSynthesisVoice(language: "zh-CN") }
+        var pool = voices.filter { genderGuess($0) == preset.female }
+        if pool.isEmpty { pool = voices }
+        pool.sort {
+            let a = ($0.language == "zh-CN" ? 0 : 1, rank($0))
+            let b = ($1.language == "zh-CN" ? 0 : 1, rank($1))
+            return a < b
+        }
+        let sameGenderPresets = presets.filter { $0.female == preset.female }
+        let index = sameGenderPresets.firstIndex { $0.id == preset.id } ?? 0
+        return pool[min(index, pool.count - 1)]
+    }
+
+    /// 系统声音没有公开性别字段，按已知中文/通用声音名称判断性别，未知返回 nil。
+    static func genderGuess(_ voice: AVSpeechSynthesisVoice) -> Bool? {
+        let key = (voice.name + " " + voice.identifier).lowercased()
+        let femaleHints = ["tingting", "ting-ting", "meijia", "sinji", "yu-shu", "yushu", "sandy", "shelley", "flo", "grandma", "婷婷", "美佳", "善怡"]
+        let maleHints = ["li-mu", "limu", "eddy", "reed", "rocko", "grandpa", "力牧"]
+        if femaleHints.contains(where: { key.contains($0) }) { return true }
+        if maleHints.contains(where: { key.contains($0) }) { return false }
+        return nil
+    }
+
+    static var selectedPresetId: String {
+        UserDefaults.standard.string(forKey: AISettingsKeys.voicePresetId) ?? ""
+    }
+
+    /// 点选预设立刻生效并持久保存（声音+音调+语速一起写入）。
+    static func apply(_ preset: SageVoicePreset) {
+        let defaults = UserDefaults.standard
+        if let voice = resolvedVoice(for: preset) {
+            defaults.set(voice.identifier, forKey: AISettingsKeys.voiceIdentifier)
+        }
+        defaults.set(preset.pitch, forKey: AISettingsKeys.voicePitch)
+        defaults.set(preset.rate, forKey: AISettingsKeys.voiceRate)
+        defaults.set(preset.id, forKey: AISettingsKeys.voicePresetId)
+    }
+
+    private static let previewSynthesizer = AVSpeechSynthesizer()
+
+    static func preview(_ preset: SageVoicePreset) {
+        previewSynthesizer.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: "你好，我是 Sage。我们一起把这道题慢慢讲清楚，懂了没有？")
+        utterance.voice = resolvedVoice(for: preset)
+        utterance.pitchMultiplier = Float(preset.pitch)
+        utterance.rate = Float(preset.rate)
+        previewSynthesizer.speak(utterance)
+    }
+
+    static func stopPreview() {
+        previewSynthesizer.stopSpeaking(at: .immediate)
+    }
+}
+
+/// 预设行：设置页与通话换声音面板共用。
+struct VoicePresetRow: View {
+    let preset: SageVoicePreset
+    let isSelected: Bool
+    var onSelect: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(preset.name)
+                            .foregroundStyle(.primary)
+                        Text("\(preset.detail) · 基于系统声音 \(SageVoice.resolvedVoice(for: preset)?.name ?? "默认") 调音")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button("试听") { SageVoice.preview(preset) }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+    }
+}
+
+/// 通话界面上方「换声音」面板：十款预设 + 完整声音列表，点选立刻生效。
+struct VoicePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(AISettingsKeys.voicePresetId) private var presetId = ""
+    @AppStorage(AISettingsKeys.voiceIdentifier) private var voiceIdentifier = ""
+    var onChanged: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("选一种声音（点选立刻生效）") {
+                    ForEach(SageVoice.presets) { preset in
+                        VoicePresetRow(preset: preset, isSelected: presetId == preset.id) {
+                            SageVoice.apply(preset)
+                            presetId = preset.id
+                            voiceIdentifier = UserDefaults.standard.string(forKey: AISettingsKeys.voiceIdentifier) ?? ""
+                            onChanged()
+                        }
+                    }
+                }
+                Section("手机里的全部中文声音") {
+                    let voices = SageVoice.chineseVoices
+                    if voices.isEmpty {
+                        Text("手机里还没有中文声音。去 iPhone 设置 → 辅助功能 → 朗读内容 → 声音 → 中文，下载高级声音后回来选。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(voices, id: \.identifier) { voice in
+                            Button {
+                                voiceIdentifier = voice.identifier
+                                presetId = ""
+                                UserDefaults.standard.set("", forKey: AISettingsKeys.voicePresetId)
+                                onChanged()
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: voiceIdentifier == voice.identifier && presetId.isEmpty ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(voiceIdentifier == voice.identifier && presetId.isEmpty ? Color.accentColor : Color.secondary)
+                                    Text(voice.name)
+                                        .foregroundStyle(.primary)
+                                    if let label = SageVoice.qualityLabel(voice) {
+                                        Text(label)
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(Color.orange.opacity(0.2)))
+                                            .foregroundStyle(.orange)
+                                    }
+                                    Spacer()
+                                    Text(voice.language)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Text("十款预设是手机已装中文声音加上音调、语速调出来的；下载高级声音后，十款都会更好听。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("换声音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onDisappear { SageVoice.stopPreview() }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

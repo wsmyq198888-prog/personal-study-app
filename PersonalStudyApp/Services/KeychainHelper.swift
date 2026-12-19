@@ -74,4 +74,6 @@ enum AISettingsKeys {
     // 语音讲题声音：所选系统声音 identifier（空=自动选最好的高级中文声）与音调
     static let voiceIdentifier = "ai_voice_identifier"
     static let voicePitch = "ai_voice_pitch"
+    // 语音讲题声音预设 id（青年女声/温柔女声等十款，空=未选预设）
+    static let voicePresetId = "ai_voice_preset_id"
 }
