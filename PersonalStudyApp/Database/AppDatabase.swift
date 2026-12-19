@@ -80,6 +80,10 @@ final class AppDatabase: ObservableObject {
 
         var config = Configuration()
         config.foreignKeysEnabled = true
+        // S02 强退持久化：WAL + synchronous=FULL，每次提交落盘，强退/断电不丢已存题
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA synchronous = FULL")
+        }
         // DatabasePool 本身即 WAL 模式，无需再设 journal_mode pragma
 
         let pool = try DatabasePool(path: dbURL.path, configuration: config)

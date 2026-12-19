@@ -5,6 +5,7 @@ enum ImageStore {
     private enum ImageStoreError: LocalizedError {
         case imageEncodingFailed
         case invalidFileName
+        case durableReadbackFailed
 
         var errorDescription: String? {
             switch self {
@@ -12,6 +13,8 @@ enum ImageStore {
                 return "无法将图片编码为 JPEG 数据。"
             case .invalidFileName:
                 return "文件名无效。"
+            case .durableReadbackFailed:
+                return "图片写入后回读校验失败，已清理未保存。"
             }
         }
     }
@@ -40,10 +43,35 @@ enum ImageStore {
 
     static func save(image: UIImage, quality: CGFloat = 0.85) throws -> String {
         let clampedQuality = max(0, min(1, quality))
-        guard let data = image.jpegData(compressionQuality: clampedQuality) else {
+        guard let data = image.normalizedOrientation().jpegData(compressionQuality: clampedQuality) else {
             throw ImageStoreError.imageEncodingFailed
         }
         return try save(data, fileExtension: "jpg")
+    }
+
+    /// S02 可靠保存：方向修正→全分辨率编码→原子写→fsync落盘→回读校验（字节>0且可解码）。
+    /// 任一步失败删除已写文件并抛错，绝不留半成品文件冒充原图。
+    static func saveDurable(image: UIImage, quality: CGFloat = 0.92) throws -> String {
+        let clampedQuality = max(0, min(1, quality))
+        guard let data = image.normalizedOrientation().jpegData(compressionQuality: clampedQuality) else {
+            throw ImageStoreError.imageEncodingFailed
+        }
+        let fileName = "\(UUID().uuidString).jpg"
+        try write(data: data, fileName: fileName)
+        do {
+            let fileURL = url(for: fileName)
+            let handle = try FileHandle(forUpdating: fileURL)
+            defer { try? handle.close() }
+            try handle.synchronize()
+            let readback = try Data(contentsOf: fileURL)
+            guard readback.count > 0, UIImage(data: readback) != nil else {
+                throw ImageStoreError.durableReadbackFailed
+            }
+        } catch {
+            delete(fileName: fileName)
+            throw ImageStoreError.durableReadbackFailed
+        }
+        return fileName
     }
 
     static func url(for fileName: String) -> URL {
@@ -137,5 +165,20 @@ enum ImageStore {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .joined()
         return sanitized.isEmpty ? "jpg" : sanitized
+    }
+}
+
+extension UIImage {
+    /// S02 方向修正：把 EXIF/相机方向烘焙进像素，保存后不再横躺。
+    /// 已是正向原样返回；否则按原 size+scale 全分辨率重绘，不缩放不降清晰度。
+    func normalizedOrientation() -> UIImage {
+        guard imageOrientation != .up else { return self }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { _ in
+            self.draw(in: CGRect(origin: .zero, size: self.size))
+        }
     }
 }

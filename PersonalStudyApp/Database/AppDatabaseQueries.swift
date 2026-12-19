@@ -161,6 +161,18 @@ extension AppDatabase {
         try write { db in try mistake.insert(db) }
     }
 
+    /// S02 幂等保存：同一草稿 id 重复点保存/失败重试只入库一次。
+    /// 单事务内按主键查存（主键唯一键兜底），已存在返回 false 不覆盖、不重复。
+    func saveMistakeIdempotent(_ mistake: Mistake) throws -> Bool {
+        try write { db in
+            if try Mistake.fetchOne(db, key: mistake.id) != nil {
+                return false
+            }
+            try mistake.insert(db)
+            return true
+        }
+    }
+
     func updateMistake(_ mistake: Mistake) throws {
         try write { db in try mistake.update(db) }
     }

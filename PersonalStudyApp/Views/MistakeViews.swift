@@ -8,12 +8,14 @@ private enum MistakeEditorSheet: Identifiable {
     case scanner
     case filePicker
     case crop
+    case camera
 
     var id: Int {
         switch self {
         case .scanner: return 0
         case .filePicker: return 1
         case .crop: return 2
+        case .camera: return 3
         }
     }
 }
@@ -75,6 +77,9 @@ struct MistakeEditorView: View {
     @State private var activeSheet: MistakeEditorSheet?
 
     @State private var isSaving = false
+    // S02 幂等：草稿 id 在编辑器生命周期内固定，重复点保存/重试不生成新题
+    @State private var draftMistakeId = UUID().uuidString
+    @State private var hasSaved = false
     @State private var agentIntakeMistakeId: String?
     @State private var showAlert = false
     @State private var alertMessage = ""
@@ -127,6 +132,7 @@ struct MistakeEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if isSaving {
@@ -229,6 +235,11 @@ struct MistakeEditorView: View {
                 .padding(.vertical, 4)
             } else {
                 HStack(spacing: 12) {
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        imageEntryButton(title: "拍照", icon: "camera") {
+                            activeSheet = .camera
+                        }
+                    }
                     if VNDocumentCameraViewController.isSupported {
                         imageEntryButton(title: "扫描", icon: "doc.viewfinder") {
                             activeSheet = .scanner
@@ -390,6 +401,13 @@ struct MistakeEditorView: View {
             }, onCancel: {
                 activeSheet = nil
             })
+        case .camera:
+            CameraPickerView(onPick: { image in
+                activeSheet = nil
+                setImage(image)
+            }, onCancel: {
+                activeSheet = nil
+            })
         case .filePicker:
             DocumentPickerView(onPick: { urls in
                 activeSheet = nil
@@ -443,10 +461,12 @@ struct MistakeEditorView: View {
     }
 
     private func setImage(_ image: UIImage) {
-        currentImage = image
+        // S02：入选即修正方向，预览/裁剪/OCR/保存看到的都是正向图
+        let normalized = image.normalizedOrientation()
+        currentImage = normalized
         imageChanged = true
         imageRemoved = false
-        runOCR(for: image, overwrite: false)
+        runOCR(for: normalized, overwrite: false)
     }
 
     private func removeImage() {
@@ -524,7 +544,8 @@ struct MistakeEditorView: View {
     // MARK: - Saving
 
     private func save(allowDuplicate: Bool = false) {
-        guard !isSaving else { return }
+        // S02 防抖+幂等：保存中或已保存成功（Agent 页返回后）再点不重复入库
+        guard !isSaving, !hasSaved else { return }
 
         let trimmedQuestion = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedQuestion.isEmpty && currentImage == nil {
@@ -546,11 +567,14 @@ struct MistakeEditorView: View {
         isSaving = true
 
         var newImagePath = existing?.imagePath ?? ""
+        var newlyWrittenImagePath: String?
         if imageRemoved {
             newImagePath = ""
         } else if imageChanged, let image = currentImage {
             do {
-                newImagePath = try ImageStore.save(image: image)
+                // S02 原图可靠落盘：方向修正+全分辨率 0.92+fsync+回读校验
+                newImagePath = try ImageStore.saveDurable(image: image, quality: 0.92)
+                newlyWrittenImagePath = newImagePath
             } catch {
                 isSaving = false
                 alertMessage = "图片保存失败：\(chineseErrorMessage(error))"
@@ -604,12 +628,12 @@ struct MistakeEditorView: View {
             mistake.verifyStatus = VerifyStatus.confirmed.rawValue
         }
 
+        var dbCommitted = false
         do {
             if existing == nil {
                 let now = Date()
-                if mistake.id.isEmpty {
-                    mistake.id = UUID().uuidString
-                }
+                // S02 固定草稿 id，配合 saveMistakeIdempotent 主键去重
+                mistake.id = draftMistakeId
                 mistake.createdAt = now
                 mistake.updatedAt = now
                 mistake.nextReviewDate = Calendar.current.date(byAdding: .day, value: 1, to: now) ?? now
@@ -618,11 +642,16 @@ struct MistakeEditorView: View {
                 mistake.consecutiveCorrect = 0
                 mistake.wrongCount = 1
                 mistake.reviewCount = 0
-                try database.saveMistake(mistake)
+                let inserted = try database.saveMistakeIdempotent(mistake)
+                if !inserted, let newlyWrittenImagePath {
+                    // 已入库过（重试）：删本次新写的图，库里仍指向首次原图
+                    ImageStore.delete(fileName: newlyWrittenImagePath)
+                }
             } else {
                 mistake.updatedAt = Date()
                 try database.updateMistake(mistake)
             }
+            dbCommitted = true
 
             if !oldImagePath.isEmpty && oldImagePath != newImagePath {
                 ImageStore.delete(fileName: oldImagePath)
@@ -634,6 +663,7 @@ struct MistakeEditorView: View {
                     field: pair.field, oldValue: pair.old, newValue: pair.new,
                     questionSummary: mistake.questionText, subjectRaw: mistake.subjectRaw)
             }
+            hasSaved = true
             database.bumpDataVersion()
             DiagnosticLog.record(database: database, taskId: "mistake-\(mistake.id)",
                                  stage: existing == nil ? "错题录入完成" : "错题编辑完成",
@@ -647,6 +677,10 @@ struct MistakeEditorView: View {
                 dismiss()
             }
         } catch {
+            // S02 回滚：仅入库未提交时删刚写的原图；已提交绝不删记录引用的图
+            if !dbCommitted, let newlyWrittenImagePath {
+                ImageStore.delete(fileName: newlyWrittenImagePath)
+            }
             isSaving = false
             alertMessage = "保存失败：\(chineseErrorMessage(error))"
             showAlert = true
