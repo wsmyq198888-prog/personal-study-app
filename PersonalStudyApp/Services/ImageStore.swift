@@ -61,17 +61,25 @@ enum ImageStore {
         return try? Data(contentsOf: fileURL)
     }
 
+    private static let imageCache = NSCache<NSString, UIImage>()
+
     static func loadImage(fileName: String) -> UIImage? {
-        guard let data = loadData(fileName: fileName) else {
+        if let cached = imageCache.object(forKey: fileName as NSString) {
+            return cached
+        }
+        guard let data = loadData(fileName: fileName),
+              let image = UIImage(data: data) else {
             return nil
         }
-        return UIImage(data: data)
+        imageCache.setObject(image, forKey: fileName as NSString)
+        return image
     }
 
     static func delete(fileName: String) {
         guard let safeName = safeFileName(fileName) else {
             return
         }
+        imageCache.removeObject(forKey: fileName as NSString)
         let fileURL = imagesDirectory.appendingPathComponent(safeName, isDirectory: false)
         try? FileManager.default.removeItem(at: fileURL)
     }
