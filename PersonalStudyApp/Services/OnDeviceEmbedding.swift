@@ -332,7 +332,7 @@ final class EmbeddingIndexer: ObservableObject {
         // 收集全部来源文本
         var sources: [EmbeddingSource] = []
         do {
-            try writer.read { db in
+            try await writer.read { db in
                 let pageRows = try Row.fetchAll(db, sql: """
                     SELECT p.id AS id, p.ocrText AS ocr, p.correctedText AS corrected,
                            p.latexText AS latex, m.title AS title, m.chapter AS chapter,
@@ -399,7 +399,7 @@ final class EmbeddingIndexer: ObservableObject {
         // 已有分块
         var existing: [String: (hash: String, modelId: String)] = [:]
         do {
-            try writer.read { db in
+            try await writer.read { db in
                 let rows = try Row.fetchAll(db, sql: """
                     SELECT sourceKind, sourceId, chunkIndex, textHash, modelId FROM embedding_chunks
                     """)
@@ -433,7 +433,7 @@ final class EmbeddingIndexer: ObservableObject {
         var failed = 0
         // 先删过期/孤儿，再逐块算向量分批写入；取消时已写部分保留，下轮续算
         do {
-            try writer.write { db in
+            try await writer.write { db in
                 for key in staleKeys {
                     let parts = key.split(separator: "|", maxSplits: 2).map(String.init)
                     guard parts.count == 3, let idx = Int(parts[2]) else { continue }
